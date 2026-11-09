@@ -130,28 +130,41 @@ export function createPromptExt(deps: {
         }
       })
       // ② 宿主段落条目 —— 面板按 `group` 分节；`sortable: false` 不给拖
-      //   （排序落盘不认段 id，拖了也是假交互）；`editable` 缺省 = 只读
-      //   （别人的段我们不提供改写，只开关）。
+      //   （排序落盘不认段 id，拖了也是假交互）；`editable: true` ⇒ 与准则同一条
+      //   「修改」通道（第二层原本只能开关，用户点名要能改宿主自带的那部分）。
       const off = disabledSectionNames(data)
+      const sectionText = data.sectionText ?? {}
       const sections = deps.getSections()
         // 防御过滤：自己的准则段恒不列（清单源已排除，这里再拦一道 ——
         // 列了它就是"同一件事的第二个开关"，两处状态必然漂移）。
         .filter((s) => s.name !== OWN_SECTION_NAME)
-        .map((s) => ({
+        .map((s) => {
+        const override = sectionText[s.name]
+        const overridden = override !== undefined
+        // ⚠️ 面板显示**生效中的**标题与正文（含覆盖），不是宿主原文：用户改完必须
+        //   看到自己改的那版，否则「保存了又变回去」——与分类 `effectiveText` 同一条纪律。
+        const body = override?.body !== undefined && override.body !== '' ? override.body : s.text
+        return {
         id: sectionControlId(s.name),
         // 标题去掉组前缀（组名给了语境）：组「工具说明」下的 `write`，
         // 比孤零零的 `tool:write` 好读；完整名放 `detail`（报问题时可指认）。
-        title: sectionTitleOf(s.name),
+        // 用户改过的标题优先 —— 同样是"面板显示 = 生效值"。
+        title: override?.title ?? sectionTitleOf(s.name),
         on: !off.has(s.name),
         detail: s.name,
         // ⚠️ 空原文要**说清是空的**，不能给空串（2026-10-21 真机实测）：
         //   `deployment:persona-prefix` / `persona-suffix` 的 provider 在未配置
         //   人设时返回 ""，面板上就是一条没有正文的行 —— 用户只能盲切。
         //   这不是"忘了给原文"，是这一段此刻**确实没内容**，说清楚才谈得上判断。
-        body: s.text === '' ? '（此段当前为空）' : s.text,
+        body: body === '' ? '（此段当前为空）' : body,
         group: groupLabelOf(s.name),
         sortable: false,
-      }))
+        // 段**不能删**（它不是我们的条目）：`custom: false` ⇒ 弹窗给「还原」不给「删除」。
+        custom: false,
+        overridden,
+        editable: true,
+        }
+      })
       return [...categories, ...sections]
     },
     setControl: (controlId, on) => {
@@ -191,16 +204,35 @@ export function createPromptExt(deps: {
     //   存全文的话，用户改一个字就永久冻结整段，之后内置更新对它们完全失效。
     setControlText: (controlId, patch) => {
       if (!store) return false
+      // ⚠️ **空串直接拒绝**（返回 false ⇒ 核心回 400）：空标题会让这一行没名字，
+      //   空正文会让规则凭空消失 —— 两者都像"被关了"而不是"被改坏了"。
+      if (patch.title !== undefined && patch.title.trim() === '') return false
+      if (patch.body !== undefined && patch.body.trim() === '') return false
       const data = readData()
+      // ---- 段落文本（`sec:` 前缀）：写 `data.sectionText`，与分类覆盖分键 ----
+      // ⚠️ 段落**允许改标题**，但它只是面板上的**显示名** —— 落盘键、开关、
+      //   装配过滤一律用 `secName`（段名），`detail` 里保留宿主原名供指认。
+      //   不给改标题的话，「修改」弹窗（标题+正文一起提交）对段落恒回 400，
+      //   而报的是 `unknown controlId` —— 用户根本猜不到"是标题不能改"。
+      const secName = sectionNameOf(controlId)
+      if (secName !== null) {
+        if (secName === OWN_SECTION_NAME) return false
+        // 只认**当前清单里**的段（清单 = 装配事实）：旧版宿主留下的名字写进去
+        // 永远不会生效，面板还会显示一条"改过了"的假状态。
+        if (!deps.getSections().some((s) => s.name === secName)) return false
+        const prev = data.sectionText?.[secName] ?? {}
+        store.writeData(EXT_PROMPT_ID, {
+          ...data,
+          // ⚠️ **只并这一个键**：writeData 是整块替换，漏一个键就是丢一份数据。
+          sectionText: { ...data.sectionText, [secName]: { ...prev, ...patch } },
+        })
+        return true
+      }
       // ⚠️ 用**合成列表**（内置 + 自建）而不是 `PROMPT_CATEGORIES`：
       //   自建条目的 id 根本不在内置常量里 ⇒ 切它的开关恒被拒，
       //   报 `unknown controlId`（2026-09-30 实测：用户看到"自定义的开关控制报错"）。
       const known = resolveCategories(data).some((c) => c.id === controlId)
       if (!known) return false
-      // ⚠️ **空串直接拒绝**（返回 false ⇒ 核心回 400）：空标题会让这一行没名字，
-      //   空正文会让规则凭空消失 —— 两者都像"被关了"而不是"被改坏了"。
-      if (patch.title !== undefined && patch.title.trim() === '') return false
-      if (patch.body !== undefined && patch.body.trim() === '') return false
       // ⚠️ **只并这一个键**：writeData 是整块替换，漏一个键就是丢一份数据
       //   （`store.test.ts` 有同款纪律：置开关不能把 data 冲掉）。
       const prev = data.text?.[controlId] ?? {}
@@ -265,10 +297,20 @@ export function createPromptExt(deps: {
      *
      * ⚠️ 自定义条目返回 false —— 它**没有"内置版本"**可回退；
      *   它的对应手段是「删除」。
+     *
+     * 段落（`sec:`）的"内置版本"是**宿主此刻给的原文**，不是代码里的常量 ——
+     * 所以还原 = 删掉我们存的覆盖，让 waterfall 原样放行。
      */
     resetControlText: (controlId) => {
       if (!store) return false
       const data = readData()
+      const secName = sectionNameOf(controlId)
+      if (secName !== null) {
+        if (secName === OWN_SECTION_NAME) return false
+        if (data.sectionText?.[secName] === undefined) return false // 没改过，无需写盘
+        store.writeData(EXT_PROMPT_ID, { ...data, sectionText: omit(data.sectionText, secName) })
+        return true
+      }
       // ⚠️ 这里**刻意只用内置常量**：还原的语义是"回到内置内容"，
       //   自建条目**没有内置版本**可回退（它的对应手段是删除）。
       if (!PROMPT_CATEGORIES.some((c) => c.id === controlId)) return false

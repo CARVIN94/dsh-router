@@ -100,8 +100,9 @@ async function assembleWithSections(
     cache.update(result.sections)
     if ((opts.masterOn ?? enabled) !== true) return result
     const off = disabledSectionNames(opts.data as never)
-    if (off.size === 0) return result
-    return { ...result, sections: filterSections(result.sections, off) }
+    const edits = (opts.data as { sectionText?: Record<string, { body?: string }> } | undefined)?.sectionText
+    if (off.size === 0 && edits === undefined) return result
+    return { ...result, sections: filterSections(result.sections, off, edits) }
   })
   // 本扩展自己的准则段（带正文哨兵，便于断言它没被段开关删掉）
   const dispose = mountPromptSection({
@@ -138,5 +139,46 @@ test('★ 真装配链：总开关关 ⇒ 一个段都不动（扩展关 = 不�
   const r = await assembleWithSections({ masterOn: false, data: { sections: { 'deployment:persona-prefix': false } } })
   assert.ok(r.names.includes('deployment:persona-prefix'), '总开关关掉后仍在过滤 ⇒ 关了还生效')
   assert.ok(r.text.includes('PERSONA-PREFIX-SENTINEL'), '总开关关掉后 persona 正文不见了')
+  r.dispose()
+})
+
+// ── 段落正文可改（2026-11-09）────────────────────────────────
+test('★ 真装配链：改段落正文 ⇒ 最终 prompt 里是改后的内容，且在**原位置**', async () => {
+  // 为什么这条不能只在纯逻辑层测：`filterSections` 返回什么只是"我以为"，
+  // 宿主 `renderPrompt` 才是模型真看到的东西；且替换必须在**同一段位**完成 ——
+  // 换成"删掉再追加一段"会让它跑到 prompt 末尾，规则之间的先后关系就变了。
+  const target = 'deployment:persona-prefix'
+  const r = await assembleWithSections({
+    data: { sectionText: { [target]: { body: 'MY-OWN-PERSONA' } } },
+  })
+  assert.ok(r.text.includes('MY-OWN-PERSONA'), '改后的正文没进最终 prompt')
+  assert.equal(r.text.includes('PERSONA-PREFIX-SENTINEL'), false, '宿主原文还在 ⇒ 覆盖没生效（两份并存）')
+  assert.equal(r.names.includes(target), true, '改正文不该顺手删段')
+  r.dispose()
+  // 位置：与**没改时**的段序逐项相同 —— 改文本是原地替换，不是"删掉再追加"
+  // （后者会把它挪到 prompt 末尾，规则之间的先后关系就变了，而正文全在、
+  //    肉眼很难发现）。
+  const baseline = await assembleWithSections({})
+  assert.deepEqual(r.names, baseline.names, '改正文改变了段序 ⇒ 不是原地替换')
+  baseline.dispose()
+})
+
+test('★ 真装配链：改正文不吃「关段」的账 —— 关掉的段改了也不出现', async () => {
+  const target = 'deployment:persona-prefix'
+  const r = await assembleWithSections({
+    data: { sections: { [target]: false }, sectionText: { [target]: { body: 'MY-OWN-PERSONA' } } },
+  })
+  assert.equal(r.text.includes('MY-OWN-PERSONA'), false, '关了还能看到正文 ⇒ 关段被覆盖绕过了')
+  assert.equal(r.names.includes(target), false)
+  r.dispose()
+})
+
+test('★ 真装配链：总开关关 ⇒ 改动也不生效（扩展关 = 完全不干预）', async () => {
+  const r = await assembleWithSections({
+    masterOn: false,
+    data: { sectionText: { 'deployment:persona-prefix': { body: 'MY-OWN-PERSONA' } } },
+  })
+  assert.ok(r.text.includes('PERSONA-PREFIX-SENTINEL'), '总开关关掉后正文仍被改写')
+  assert.equal(r.text.includes('MY-OWN-PERSONA'), false)
   r.dispose()
 })

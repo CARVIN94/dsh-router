@@ -45,7 +45,7 @@ const SAMPLE = [
   { name: 'tool:edit', text: 'edit tool spec' },
 ]
 
-test('★ 段落以 `sec:` 前缀进 controls，带组名、原文、且不可拖不可编辑', () => {
+test('★ 段落以 `sec:` 前缀进 controls，带组名、原文、可编辑但不可拖', () => {
   const ext = createPromptExt({
     isSystemPromptReady: () => true,
     getSections: () => SAMPLE,
@@ -60,7 +60,11 @@ test('★ 段落以 `sec:` 前缀进 controls，带组名、原文、且不可�
   assert.equal(write.group, '工具说明')
   assert.equal(write.on, true, '默认全开')
   assert.equal(write.sortable, false, '段 id 不在排序落盘范围，可拖就是假交互')
-  assert.notEqual(write.editable, true, '别人的段不给改写入口，只开关')
+  // ⚠️ 2026-11-09 用户点名「系统自带的部分我也期望能改」：这里从"只开关"
+  //   改成"能改正文"。`custom: false` 仍守着一件事 —— 宿主段**不可删**。
+  assert.equal(write.editable, true, '宿主段落打不开「修改」入口 ⇒ 系统自带的部分改不了')
+  assert.equal(write.custom, false, '宿主段被当成自建 ⇒ 弹窗会给「删除」，删了下次装配又回来')
+  assert.equal(write.overridden, false, '没改过却标 overridden ⇒ 「还原」按钮亮着')
 })
 
 test('准则分类仍在 controls 前列，且**不带** group（页头已是它的组头）', () => {

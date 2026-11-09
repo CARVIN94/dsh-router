@@ -792,7 +792,7 @@ return Object.values(table as RouterExtService)
               ok: false,
               error: op === 'remove'
                 ? '只能删除自定义准则（内置条目请用开关关掉）'
-                : '只能还原内置准则，且它得先被改过',
+                : '只能还原内置准则或宿主段落，且它得先被改过',
             })
             return
           }

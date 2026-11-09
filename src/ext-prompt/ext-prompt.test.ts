@@ -440,3 +440,74 @@ test('logo.svg 源文件与 base64 一致（改了图忘了重生成就会漂）
   const norm = (s: string): string => s.replace(/\s+/g, ' ').trim()
   assert.equal(norm(decoded), norm(src), 'logo.svg 改了但 base64 没重新生成')
 })
+
+// ── 宿主段落正文可改（2026-11-09）────────────────────────────
+//
+// 「系统自带的部分也要能改」：第二层原本 `editable` 缺省（= 只读）只能开关。
+// 这组判据守三件事：面板给得出入口、改得进落盘（与分类覆盖分键）、改完面板就变。
+const SECTIONS = [
+  { name: 'deployment:persona-prefix', text: 'PERSONA' },
+  { name: 'tool:write', text: 'WRITE SPEC' },
+]
+
+test('★ 段落条目也标 editable，且标 custom:false（不能删，只能改/还原）', () => {
+  const ext = createPromptExt({ isSystemPromptReady: () => true, getSections: () => SECTIONS, store: fakeStore({}) })
+  const sec = (ext.controls ?? []).filter((c) => c.id.startsWith('sec:'))
+  assert.equal(sec.length, SECTIONS.length, '段落条目没列出来')
+  for (const c of sec) {
+    assert.equal(c.editable, true, `${c.id} 没标 editable ⇒ 面板不给「修改」按钮`)
+    assert.equal(c.custom, false, `${c.id} 被当成自建 ⇒ 弹窗会给「删除」`)
+  }
+})
+
+test('★ 改段落正文 ⇒ 落进 sectionText，且不碰分类 text / sections 开关', () => {
+  // ⚠️ 分键的理由不是"好看"：`removeCustomControl` 按 key `omit` 清孤儿数据，
+  //   混在一个字典里删分类会顺手删掉同名段；两者的还原基准也不是一回事
+  //   （分类在 content.ts、段在宿主包里）。
+  const store = fakeStore({ categories: {}, text: { identity: { body: 'CAT' } }, sections: { 'tool:write': false } })
+  const ext = createPromptExt({ isSystemPromptReady: () => true, getSections: () => SECTIONS, store })
+  assert.equal(ext.setControlText?.('sec:tool:write', { body: 'MY SPEC' }), true, '段落改不动')
+  const data = store.readData<Record<string, unknown>>('')
+  assert.deepEqual(data?.sectionText, { 'tool:write': { body: 'MY SPEC' } })
+  assert.deepEqual(data?.text, { identity: { body: 'CAT' } }, '改段落把分类覆盖冲掉了')
+  assert.deepEqual(data?.sections, { 'tool:write': false }, '改段落把段开关冲掉了')
+})
+
+test('★ 改完面板立刻显示新正文（再次读 controls 拿到的不是宿主原文）', () => {
+  const store = fakeStore({})
+  const ext = createPromptExt({ isSystemPromptReady: () => true, getSections: () => SECTIONS, store })
+  assert.equal((ext.controls ?? []).find((c) => c.id === 'sec:tool:write')?.body, 'WRITE SPEC')
+  ext.setControlText?.('sec:tool:write', { body: 'MY SPEC' })
+  const after = (ext.controls ?? []).find((c) => c.id === 'sec:tool:write')!
+  assert.equal(after.body, 'MY SPEC', '面板还是宿主原文 ⇒ 用户以为没保存')
+  assert.equal(after.overridden, true, 'overridden 没标 ⇒ 「还原」按钮点不了')
+})
+
+test('★ 段落可改标题，但它只是显示名 —— 落盘键与 id 仍是段名', () => {
+  // 为什么必须允许：「修改」弹窗是标题+正文一起提交的。段落若拒标题，那个弹窗
+  // 对段落**恒回 400**，而错误是 `unknown controlId` —— 用户猜不到"是标题不能改"。
+  const store = fakeStore({})
+  const ext = createPromptExt({ isSystemPromptReady: () => true, getSections: () => SECTIONS, store })
+  assert.equal(ext.setControlText?.('sec:tool:write', { title: '写文件' }), true)
+  const c = (ext.controls ?? []).find((x) => x.id === 'sec:tool:write')!
+  assert.equal(c.title, '写文件', '面板没显示改后的标题')
+  assert.equal(c.id, 'sec:tool:write', '改标题把 id 改了 ⇒ 开关会写到别的段上')
+  assert.equal(c.detail, 'tool:write', 'detail 必须留着宿主原名，否则报问题指认不上')
+  assert.deepEqual(Object.keys(store.readData<Record<string, { title?: string }>>('')?.sectionText ?? {}),
+    ['tool:write'], '标题覆盖没落在段名下')
+})
+
+test('注入：清单外的段名写不进去（旧版宿主留下的名字永远不生效）', () => {
+  const ext = createPromptExt({ isSystemPromptReady: () => true, getSections: () => SECTIONS, store: fakeStore({}) })
+  assert.equal(ext.setControlText?.('sec:gone:forever', { body: 'X' }), false)
+})
+
+test('★ 还原段落 = 删掉覆盖（宿主原文回来），没改过则 false', () => {
+  const store = fakeStore({})
+  const ext = createPromptExt({ isSystemPromptReady: () => true, getSections: () => SECTIONS, store })
+  assert.equal(ext.resetControlText?.('sec:tool:write'), false, '没改过却说可还原')
+  ext.setControlText?.('sec:tool:write', { body: 'MY SPEC' })
+  assert.equal(ext.resetControlText?.('sec:tool:write'), true)
+  assert.deepEqual(store.readData<Record<string, unknown>>('')?.sectionText, {}, '覆盖没被清掉')
+  assert.equal((ext.controls ?? []).find((c) => c.id === 'sec:tool:write')?.body, 'WRITE SPEC')
+})

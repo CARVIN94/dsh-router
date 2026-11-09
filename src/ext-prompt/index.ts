@@ -112,9 +112,13 @@ export function apply(ctx: Context): void {
       const result = await next()
       cache.update(result.sections)
       if (store?.isEnabled(EXT_PROMPT_ID) !== true) return result
-      const off = disabledSectionNames(store.readData<PromptExtData>(EXT_PROMPT_ID))
-      if (off.size === 0) return result
-      return { ...result, sections: filterSections(result.sections, off) }
+      const data = store.readData<PromptExtData>(EXT_PROMPT_ID)
+      const off = disabledSectionNames(data)
+      const edits = data?.sectionText
+      if (off.size === 0 && edits === undefined) return result
+      // 段名不在清单里的关闭项/覆盖项**无害跳过**（见 `filterSections`）：
+      // 宿主段随版本增删，旧数据失效是正常生命周期，不该在这里报错。
+      return { ...result, sections: filterSections(result.sections, off, edits) }
     })
     // 段在**没有新装配时**增删（插件开关变化等）⇒ 面板清单不会自己更新，
     // 主动跑一次 assemble 刷新（它会再走上面的 waterfall ⇒ 缓存唯一写入点）。

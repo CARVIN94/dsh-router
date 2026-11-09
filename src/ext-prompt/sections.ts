@@ -129,17 +129,49 @@ export function disabledSectionNames(data: PromptExtData | undefined): Set<strin
 }
 
 /**
- * 过滤掉关闭的段（保序）。自己那段**恒放行**（理由见 `OWN_SECTION_NAME`）。
+ * 段落文本覆盖：`{ [段名]: { title?, body? } }`，**只存改过的段**。
  *
- * ⚠️ 名字不在清单里的关闭项静默跳过：宿主段随版本增删，旧数据里的名字
+ * 与分类的 `text` **分开一个键**（不是复用）：
+ *   - 键空间不同 —— 分类 id 是 `identity`/`cu-1`，段名是 `tool:write`/`plan:policy`，
+ *     撞不上，但**混在一个字典里会让"删分类"顺手删掉同名段**（`omit` 按 key 删）；
+ *   - 语义不同 —— 分类是"本插件的准则"，段是"宿主/别的插件注册的内容"，
+ *     升级时前者的内置版本在 `content.ts`、后者在宿主包里，还原的基准不一样。
+ *
+ * ⚠️ 只存覆盖值（同分类的纪律）：没改过的段不出现在这里 ⇒ 宿主升级时它跟着更新。
+ *   存全文的话用户改一个字就永久冻结宿主那一整段，之后宿主修文档对他完全失效。
+ */
+export type SectionTextOverrides = Record<string, { title?: string; body?: string }>
+
+/**
+ * 过滤掉关闭的段、换掉改过的段正文（保序）。自己那段**恒放行**（见 `OWN_SECTION_NAME`）。
+ *
+ * ⚠️ 名字不在清单里的关闭项 / 覆盖项静默跳过：宿主段随版本增删，旧数据里的名字
  * 失效是正常生命周期，报错只会把面板变成红字噪音。
  */
-export function filterSections<T extends { name: string }>(sections: readonly T[], off: ReadonlySet<string>): T[] {
-  // ⚠️ 条件是 `===` **或** 没被关 —— 我第一版写成 `!== OWN && !off.has(...)`，
-  //   把"是自己的段"当成了排除条件：结果是**准则段每次都被删掉**，而
-  //   tool:write 这些反倒留着。方向写反不会抛错，只会让面板看起来全开、
-  //   prompt 里准则凭空消失（本条判据就是靠两个方向同时断言抓出来的）。
-  return sections.filter((s) => s.name === OWN_SECTION_NAME || !off.has(s.name))
+export function filterSections<T extends { name: string; text: string }>(
+  sections: readonly T[],
+  off: ReadonlySet<string>,
+  overrides?: SectionTextOverrides,
+): T[] {
+  const out: T[] = []
+  for (const s of sections) {
+    // ⚠️ 条件是 `===` **或** 没被关 —— 我第一版写成 `!== OWN && !off.has(...)`，
+    //   把"是自己的段"当成了排除条件：结果是**准则段每次都被删掉**，而
+    //   tool:write 这些反倒留着。方向写反不会抛错，只会让面板看起来全开、
+    //   prompt 里准则凭空消失（本条判据就是靠两个方向同时断言抓出来的）。
+    if (s.name === OWN_SECTION_NAME) {
+      // 自己那段也**不吃覆盖**：它的正文由 `content.ts` 的分类开关拼出来，
+      // 在这里再盖一层就是同一段文本的两个事实源。
+      out.push(s)
+      continue
+    }
+    // ⚠️ 清单外的关闭项静默跳过：宿主段随版本增删，旧数据里的名字失效是正常
+    //   生命周期，报错只会把面板变成红字噪音。
+    if (off.has(s.name)) continue
+    const body = overrides?.[s.name]?.body
+    out.push(body !== undefined && body !== '' && body !== s.text ? { ...s, text: body } : s)
+  }
+  return out
 }
 
 /**

@@ -43,14 +43,14 @@ test('★ 只认显式 false：缺项 = 没碰过 = 开（与分类开关同一�
 })
 
 test('★ 过滤只删关闭的段，且保持原序', () => {
-  const all = [{ name: 'a' }, { name: 'b' }, { name: 'c' }]
+  const all = [{ name: 'a', text: '' }, { name: 'b', text: '' }, { name: 'c', text: '' }]
   assert.deepEqual(filterSections(all, new Set(['b'])).map((s) => s.name), ['a', 'c'])
   assert.deepEqual(filterSections(all, new Set()).map((s) => s.name), ['a', 'b', 'c'])
 })
 
 test('★ 自己的准则段恒放行（它已有总开关+分类开关，不能再被段开关关一次）', () => {
   // 即使落盘里被写进了关闭项（手改 ext.json），也不许把它过滤掉
-  const all = [{ name: OWN_SECTION_NAME }, { name: 'tool:write' }]
+  const all = [{ name: OWN_SECTION_NAME, text: '' }, { name: 'tool:write', text: '' }]
   const kept = filterSections(all, new Set([OWN_SECTION_NAME, 'tool:write']))
   // 准则段必须留下、被关的 tool:write 必须走 —— 两个方向都断言，
   // 只断"准则段在"的话，过滤器退化成"全都放行"也能过。
@@ -59,7 +59,7 @@ test('★ 自己的准则段恒放行（它已有总开关+分类开关，不能
 })
 
 test('清单外的旧名字无害：宿主换版本后旧关闭项不该报错', () => {
-  assert.doesNotThrow(() => filterSections([{ name: 'a' }], new Set(['gone:forever'])))
+  assert.doesNotThrow(() => filterSections([{ name: 'a', text: '' }], new Set(['gone:forever'])))
 })
 
 test('缓存：自己的段不进清单，且返回值是拷贝（调用方改不动缓存）', () => {
@@ -120,4 +120,36 @@ test('条目标题去掉组前缀（组名已经给了语境）', () => {
 
 test('空清单 ⇒ 空分组（不产出空壳组）', () => {
   assert.deepEqual(groupSections([]), [])
+})
+
+// ── 段落正文覆盖（2026-11-09）────────────────────────────────
+test('★ 覆盖只换正文、不动名字与顺序', () => {
+  const all = [{ name: 'a', text: 'A' }, { name: 'b', text: 'B' }]
+  const out = filterSections(all, new Set(), { b: { body: 'B2' } })
+  assert.deepEqual(out.map((s) => s.name), ['a', 'b'])
+  assert.deepEqual(out.map((s) => s.text), ['A', 'B2'])
+})
+
+test('★ 空串覆盖视为非法（脏数据不能让一段凭空消失）', () => {
+  // 空正文在装配里等于"这一段没了"，而用户以为它只是"被改了" —— 与分类的
+  // `effectiveText` 同一纪律。写入端会拒，这里防手改 ext.json 进来的脏数据。
+  const all = [{ name: 'a', text: 'A' }]
+  assert.deepEqual(filterSections(all, new Set(), { a: { body: '' } }), all)
+  assert.deepEqual(filterSections(all, new Set(), { a: {} }), all, '只有 title 的覆盖不该动正文')
+})
+
+test('★ 自己的准则段不吃覆盖（它的正文只有一个事实源：分类开关）', () => {
+  const all = [{ name: OWN_SECTION_NAME, text: 'GUIDE' }]
+  const out = filterSections(all, new Set(), { [OWN_SECTION_NAME]: { body: 'HIJACKED' } })
+  assert.equal(out[0]!.text, 'GUIDE', '准则段被覆盖改了 ⇒ 面板改分类却看到另一份文本')
+})
+
+test('清单外的段名覆盖无害（宿主换版本后旧覆盖不炸）', () => {
+  const all = [{ name: 'a', text: 'A' }]
+  assert.doesNotThrow(() => filterSections(all, new Set(), { 'gone:forever': { body: 'X' } }))
+})
+
+test('覆盖与关段同时给：关段优先（改了也必须消失）', () => {
+  const all = [{ name: 'a', text: 'A' }]
+  assert.deepEqual(filterSections(all, new Set(['a']), { a: { body: 'A2' } }), [])
 })

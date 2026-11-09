@@ -6,6 +6,7 @@
  * 都在这里，且这里能注入违规用例证明它们会变红。
  */
 import { PROMPT_CATEGORIES, PROMPT_TITLE, type PromptCategory } from './content.ts'
+import type { SectionTextOverrides } from './sections.ts'
 
 /** 落盘在 `router.extStore` 数据块里的形状。 */
 export interface PromptExtData {
@@ -51,6 +52,14 @@ export interface PromptExtData {
    * 传输层编码，落盘用裸名，见 sections.ts）。
    */
   sections?: Record<string, boolean>
+  /**
+   * **用户改过的宿主段落文本**：`{ [段名]: { title?, body? } }`，只存改过的段。
+   *
+   * ⚠️ 与分类的 `text` **分两个键**：分类 id 与段名虽然当前撞不上，但混在一个
+   *   字典里，删分类时按 key `omit` 会顺手删掉同名段；两者的"内置基准"也不同
+   *   （分类在 `content.ts`，段在宿主包里），还原的对象不是一回事。
+   */
+  sectionText?: SectionTextOverrides
 }
 
 /** 一条分类上用户改过的字段（只记改了的那些）。 */

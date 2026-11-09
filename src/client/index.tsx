@@ -1,27 +1,33 @@
 /**
  * Client half of dsh-router.
  *
- * 挂载点是「设置 → 路由」（官方 `settings.section` 座位），不再是侧边栏
- * DOM 注入 + 中心栏劫持。`slots` / `locale` 由宿主运行时提供（profile 的
- * node_modules 里 @deepseek-ai 是空的：这些包不入 node_modules，按
- * package.json 的 dsh.client.inject 声明即可）。
+ * 挂载点是「设置 → 路由」（官方 `settings.section` 座位，图标走官方
+ * `settings.section.icon` 槽位），不再是侧边栏 DOM 注入 + 中心栏劫持。
+ * `slots` / `locale` 由宿主运行时提供（profile 的 node_modules 里
+ * @deepseek-ai 是空的：这些包不入 node_modules，按 package.json 的
+ * dsh.client.inject 声明即可）。
  *
- * 拿不到 slots 时（老宿主）回退到原来的中心栏面板，不至于整个插件失效。
+ * 拿不到 slots 时（老宿主）回退到原来的中心栏面板。这套回退属于旧版兼容，
+ * 与官方图标槽位无关，保留待定（不在图标迁移单元内）。
  */
 import { mountRouterWorkspace } from './workspace-mount.tsx'
 import { RouterSettingsSection } from './settings-section.tsx'
 import { RouterComponentsSection } from './RouterComponentsSection.tsx'
-import { registerSettingsNavIcon } from './settings-nav-icon.ts'
+import { SettingsNavIcon } from './SettingsNavIcon.tsx'
 import { rewriteRouterModelHint } from './model-hint-copy.ts'
 import { LastHitDock } from './LastHitDock.tsx'
-import { ROUTER_API_BASE } from '../shared.ts'
 import './router.css'
 
-/**
- * 设置导航里这一页的显示名。同时是注册 label 和「认领图标」时匹配的文案，
- * 两处必须一致 —— 认领逻辑按可见文案找自己那一行（见 settings-nav-icon.ts）。
- */
+/** 设置导航里这一页的显示名（`settings.section` 的 label）。 */
 const SECTION_LABEL = '路由'
+
+/**
+ * 设置页这一节的 id。**图标注册必须用它**：宿主取图标时按
+ * `renderSlot('settings.section.icon', ..., { only: row.id })` 过滤
+ * （dsh-client-ui-settings-general/lib/client.js:310-315），注册 id 与
+ * section id 不一致就永不渲染。收成一个常量，免得两处字面量漂移。
+ */
+const SECTION_ID = 'dsh-router'
 
 /**
  * 必须声明：Cordis 的 ctx 是 Proxy，未声明就访问 `ctx.slots` 会直接抛
@@ -69,10 +75,28 @@ function mountSettingsSection(ctx: Ctx): (() => void) | undefined {
   //   只能取同值，让注册顺序决定。
   return slots.inject('settings.section', () => slots.register({
     name: 'settings.section',
-    id: 'dsh-router',
+    id: SECTION_ID,
     order: 10,
     label: SECTION_LABEL,
   }, RouterSettingsSection))
+}
+
+/**
+ * 给「路由」这一行挂官方图标（`settings.section.icon` 槽位，inline list）。
+ *
+ * 注册 id 必须逐字等于 section 的 id（见 {@link SECTION_ID}）。`label` 在
+ * 这个槽位不显示，只作为注册元数据留一个可读名字。宿主无注册时保留默认齿轮，
+ * 所以这里不需要任何 DOM 认领。
+ */
+function mountSettingsNavIcon(ctx: Ctx): (() => void) | undefined {
+  const slots = ctx.slots
+  if (slots === undefined) return undefined
+  return slots.inject('settings.section.icon', () => slots.register({
+    name: 'settings.section.icon',
+    id: SECTION_ID,
+    order: 10,
+    label: SECTION_LABEL,
+  }, SettingsNavIcon))
 }
 
 /**
@@ -108,12 +132,14 @@ export function apply(ctx: Ctx): void {
     return
   }
   ctx.effect(() => disposeSettings, 'dsh-router: settings section')
+  const disposeNavIcon = mountSettingsNavIcon(ctx)
+  if (disposeNavIcon !== undefined) {
+    ctx.effect(() => disposeNavIcon, 'dsh-router: settings nav icon')
+  }
   const disposeComponents = mountComponentsSection(ctx)
   if (disposeComponents !== undefined) {
     ctx.effect(() => disposeComponents, 'dsh-router: plugin page components')
   }
-  // 换掉宿主的默认齿轮（契约没有 icon 字段，只能注册后认领自己的行）
-  ctx.effect(() => registerSettingsNavIcon(SECTION_LABEL), 'dsh-router: settings nav icon')
-  // 设置-模型 里 Router 卡片的那句死路提示 → 正确说法（同样只能认领后就地改写）
+  // 设置-模型 里 Router 卡片的那句死路提示 → 正确说法（只能认领后就地改写）
   ctx.effect(() => rewriteRouterModelHint(), 'dsh-router: models provider hint copy')
 }

@@ -13,7 +13,7 @@
 
 | | 谁负责 |
 |---|---|
-| 组合回退、按策略选中模型 | 核心 |
+| 组合降级链、按组合顺序精准选中模型 | 核心 |
 | **账号池**:选号、冷却、遍历回退 | 核心 |
 | 响应写入(状态行、SSE 头、JSON body) | 核心 |
 | 模型启用/禁用、自定义模型、别名 | 核心 |
@@ -83,12 +83,9 @@ js 报告**此刻**观察到的账户状况,而不是把上游原始响应丢给
 | `bad_request` | **请求本身不合法,被上游拒**(参数错/图片认不出/tool_call 配对断裂;不是账号的失败) |
 | `restricted` | **上游按账号做了风控**(WorkBuddy 的 11140),不是凭证失效;处置同 `session_dead`(连接级冷却 + 换号)但**更短——2 分钟**自愈(风控多为误伤,验证成本低),无需重新登录 |
 
-**新增 state 是向后兼容的**:插件可以先于核心发版。核心对**不认识的** state
-一律按 `unknown` 处置(瞬时冷却 + 换号),绝不抛异常——因为 state 是跨包的
-运行时字符串,`Record<AccountState, Rule>` 只在编译期穷举管不住它。曾经
-codebuddy 0.3.25 先报了 `restricted` 而核心还是 0.4.9,`RULES[state]` 取到
-`undefined`,`.cooldown` 抛 TypeError 穿透到宿主 webServer 的兜底,
-**整个响应变成 400**(2026-11-02 事故)。
+**跨包运行时字符串的 fail-safe**:未知 state 一律按 `unknown` 处置,不猜测、
+不恢复旧行为、不抛异常。state 是跨包的运行时字符串,`Record<AccountState, Rule>`
+只在编译期穷举管不住它;核心只在自己这一处边界保留该防护。
 
 **`status()` 里报 `quota` / `session_dead` / `restricted` 会影响选号**:这三个是
 「要靠外部动作或时间才能恢复」的账号级事实(充值、重新登录、等风控到期),核心
@@ -154,8 +151,8 @@ type ChatOnceResult =
 
 - **不写 `res`**。响应写入归核心。流式时 js 把上游协议**转成 OpenAI SSE** 后把流
   交回来(格式转换是上游协议细节,归 js;写响应是策略,归核心)
-- **不遍历账号、不 `continue` 换号**。核心按 `poolOrder` + `poolStrategy` 选号,
-  拿到 `{ ok:false }` 自己决定下一个试谁
+- **不遍历账号、不 `continue` 换号**。核心按会话亲和选号(`poolOrder` 只定候选
+  顺序,没有策略旋钮),拿到 `{ ok:false }` 自己决定下一个试谁
 - 失败时给 `state`,核心按它处置:
 
 | state | 核心处置 |
@@ -167,7 +164,7 @@ type ChatOnceResult =
 | `unavailable` / `transport` / `unknown` | 瞬时短冷却 30s(**每次都冷**,不攒次数) |
 | `no_such_model` | **不惩罚账号**,核心直接跳过整个供应商换下一个 |
 | `bad_request` | **不惩罚账号**(请求非法不是号的错),核心直接跳到下一个模型/供应商 |
-| *(核心不认识的)* | 按 `unknown` 处置(瞬时冷 30s + 换号)。插件可以先于核心发版,这条兜底保证版本错配不会把端点打成 400 |
+| *(核心不认识的)* | 按 `unknown` 处置(瞬时冷 30s + 换号):跨包运行时字符串的 fail-safe,不恢复旧行为 |
 
 - 非流式若聚合后发现**空响应**(无 content / reasoning / tool_calls),请返回
   `{ ok:false, state:'unknown' }` 而不是 `ok:true`——空响应交给核心换号/换模型回退,

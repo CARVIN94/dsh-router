@@ -20,7 +20,12 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { ServerResponse } from 'node:http'
 import { Router } from './index.ts'
+import { AccountPool } from './account-pool.ts'
+import type { AccountPool as Pool } from './account-pool.ts'
+import type { ChatOnceResult, SupplierAccountNow, SupplierStatusNow } from '../suppliers/contract.ts'
+import type { ModelInfo } from './types.ts'
 
 /** 造一个空 stateFile 的临时目录（组合落在同目录的 combos.json）。 */
 function fixture(): { dir: string; stateFile: string } {
@@ -122,4 +127,68 @@ test('★ 注入：拿掉通知 ⇒ 上面几条会红（反向自检）', () =>
   // 落盘仍然发生（这条路径没被改坏），但没有任何通知出口可发
   const onDisk = JSON.parse(readFileSync(combosFile, 'utf8')) as { combos: unknown[] }
   assert.equal(onDisk.combos.length, 1, '落盘行为必须保持')
+})
+
+/* ------------------------------------------------------------------ */
+/* 旧格式 combos.json 不做静默转换                                     */
+/* ------------------------------------------------------------------ */
+
+/** 探针供应商：任何 chatOnce 调用都算「旧格式被偷偷拿去跑了」。 */
+function spySupplier(id: string, modelId: string) {
+  let calls = 0
+  return {
+    get calls() { return calls },
+    s: {
+      id, name: id, priority: 0, pool: new AccountPool() as Pool,
+      status: (): SupplierStatusNow => ({ id, name: id, accounts: [{ uid: `${id}-u1`, credits: 0, state: 'ok' }] }),
+      listModels: async (): Promise<ModelInfo[]> => [{ id: modelId }],
+      modelsWithEnabled: async () => [{ id: modelId, enabled: true }],
+      getAlias: () => id,
+      accounts: (): SupplierAccountNow[] => [{ uid: `${id}-u1`, credits: 0, state: 'ok' }],
+      chatOnce: async (): Promise<ChatOnceResult> => {
+        calls += 1
+        return { ok: true, status: 200, body: '{"ok":1}' }
+      },
+      dispose: () => {},
+    },
+  }
+}
+
+function fakeRes(): ServerResponse {
+  return {
+    writeHead: (): unknown => undefined,
+    end: (): unknown => undefined,
+    write: (): boolean => true,
+    once: (): unknown => undefined,
+    removeListener: (): unknown => undefined,
+    destroy: (): unknown => undefined,
+  } as unknown as ServerResponse
+}
+
+test('★ 旧格式 combos.json（steps / alias-id / 裸 id）整条丢弃，不静默转换也不遍历', async () => {
+  const { stateFile } = fixture()
+  const combosFile = join(stateFile, '..', 'combos.json')
+  writeFileSync(combosFile, JSON.stringify({ combos: [
+    { id: 'old-steps', name: 'old-steps', steps: [{ supplier: 'supA,a-model' }] },
+    { id: 'old-alias', name: 'old-alias', models: ['supA/a-model'] },
+    { id: 'old-bare', name: 'old-bare', models: ['a-model'] },
+    { id: 'mixed', name: 'mixed', models: ['supA,a-model', 'a-model'] },
+    { id: 'valid', name: 'valid', models: ['supA,a-model'] },
+  ] }))
+  const logs: string[] = []
+  const router = new Router(stateFile, undefined, (m) => { logs.push(m) })
+  const a = spySupplier('supA', 'a-model')
+  router.add(a.s as unknown as Parameters<Router['add']>[0])
+
+  const combos = await router.combos()
+  assert.deepEqual(combos.map((c) => c.id), ['valid'], '只保留合法存储格式的组合')
+  assert.deepEqual(combos[0]?.models, ['supA,a-model'], '合法组合原样保留')
+  assert.equal(logs.length, 4, '每条被丢弃的组合记一行日志')
+
+  // 被丢弃的组合名不该还能进路由：走直调路径时不会被任何供应商接住
+  await router.chatCompletions(
+    { model: 'old-bare', stream: false, rawBody: JSON.stringify({ model: 'old-bare', messages: [] }) },
+    fakeRes(),
+  )
+  assert.equal(a.calls, 0, '旧格式不该被静默转换后拿去调供应商')
 })

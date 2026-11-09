@@ -45,6 +45,18 @@ function openAIError(code: string, msg: string): Record<string, unknown> {
   return { error: { message: msg, type: 'api_error', code } }
 }
 
+/**
+ * 组合模型引用的**唯一**合法存储格式：`supplierId,modelId`。
+ *
+ * 逗号两侧都必须非空；模型 id 本身可含斜杠（如 `deepseek-ai/xxx`），所以只按
+ * 第一个逗号切开，不碰斜杠。旧形态（裸 id / `alias/id` / steps）一律不认，
+ * 由调用方丢弃或拒绝——不做静默转换。
+ */
+function isStoredModelRef(m: string): boolean {
+  const at = m.indexOf(',')
+  return at > 0 && at < m.length - 1
+}
+
 function writeJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -785,46 +797,28 @@ export class Router {
     this.log(`chat ${JSON.stringify(reqModel)} → ${detail} ${ms}ms`)
   }
 
+  /**
+   * 读取 combos.json。存储格式只认 `supplierId,modelId`：
+   * 只要组合的模型列表里有一条读不了（旧 steps / alias-id / 裸 id / 空列表），
+   * 就整条丢弃并记一行日志，不静默转换、不留降级形态。
+   */
   private loadCombos(): void {
     if (this.combosFp === '') return
     try {
       const f = JSON.parse(readFileSync(this.combosFp, 'utf8')) as { combos?: Combo[] }
-      if (Array.isArray(f.combos)) {
-        // 兼容旧格式：steps(供应商) → models(模型)；旧 strategy 字段静默忽略。
-        this.customCombos = f.combos
-          .filter((c) => typeof c.id === 'string' && c.id !== '')
-          .map((c) => {
-            const old = c as unknown as { steps?: Array<{ supplier: string }> }
-            const raw = Array.isArray(c.models)
-              ? c.models.filter((m) => typeof m === 'string' && m !== '')
-              : Array.isArray(old.steps)
-                ? old.steps
-                    .map((s) => s.supplier)
-                    .filter((m) => typeof m === 'string' && m !== '')
-                : []
-            // 存储格式 = supplierId,modelId。旧数据的两种形态都在这里归一：
-            // - 旧版全名 alias/id → 用别名反查供应商，存 supplierId,id
-            // - 裸 id（上一版）→ 查不到供应商，保持裸 id，路由时降级为遍历
-            // 用 indexOf 而非 lastIndexOf：模型 id 本身可含斜杠（如
-            // deepseek-ai/xxx），剥最后一段会把命名空间吃掉。
-            const models = raw.map((m) => {
-              const comma = m.indexOf(',')
-              if (comma > 0) return m // 已是 supplierId,modelId
-              const slash = m.indexOf('/')
-              if (slash <= 0) return m // 裸 id：保持，路由降级为遍历
-              const alias = m.slice(0, slash)
-              const modelId = m.slice(slash + 1)
-              const s = this.active.find((x) => x.getAlias() === alias)
-              return s === undefined ? modelId : `${s.id},${modelId}`
-            })
-            return {
-              id: c.id,
-              name: typeof c.name === 'string' ? c.name : c.id,
-              models,
-            }
-          })
-          .filter((c) => c.models.length > 0)
+      if (!Array.isArray(f.combos)) return
+      const kept: Combo[] = []
+      for (const c of f.combos) {
+        const id = typeof c?.id === 'string' ? c.id : ''
+        const models = Array.isArray(c?.models) ? c.models : undefined
+        if (id === '' || models === undefined || models.length === 0 ||
+            models.some((m) => typeof m !== 'string' || !isStoredModelRef(m))) {
+          this.log(`combo ${JSON.stringify(id || c?.name || '')} 模型格式非法（应为 supplierId,modelId），已丢弃`)
+          continue
+        }
+        kept.push({ id, name: typeof c.name === 'string' ? c.name : id, models })
       }
+      this.customCombos = kept
     } catch {
       // 无文件或损坏 → 空
     }
@@ -928,9 +922,12 @@ export class Router {
       try {
         const ids = s.customModelIds?.()
         for (const id of ids ?? []) {
-          if (!seen.has(id)) {
-            seen.add(id)
-            out.push({ id })
+          // customModelIds 存裸 modelId；对外目录必须是 alias/model 全名：
+          // 直调按别名反查供应商，chatWithTarget 再把全名原样交给插件。
+          const full = `${s.getAlias()}/${id}`
+          if (!seen.has(full)) {
+            seen.add(full)
+            out.push({ id: full })
           }
         }
       } catch {
@@ -981,7 +978,7 @@ export class Router {
    * 单位:`ModelInfo.context_length` 存的是 **K**(供应商插件统一
    * `Math.round(tokens / 1000)`,见 codebuddy plugin),这里换算回 token。
    *
-   * 取最小而不是最大:组合会按策略 fallback 到任意一个模型,按最窄的声明
+   * 取最小而不是最大:组合是降级链,可能落到其中任意一个模型,按最窄的声明
    * 才能让「快满了」这件事在任何一条分支上都成立。
    */
   comboContextWindow(combo: Combo): number | undefined {
@@ -1093,35 +1090,15 @@ export class Router {
     return groups.filter((g): g is NonNullable<typeof g> => g !== undefined)
   }
 
+  /** 组合提交的模型引用必须是 `supplierId,modelId`；trim 之后仍不合法就整单拒绝。 */
   private validModels(models: string[]): boolean {
     return Array.isArray(models) && models.length > 0 && models.every((m) =>
-      typeof m === 'string' && m !== '')
+      typeof m === 'string' && isStoredModelRef(m.trim()))
   }
 
-  /** 组合模型统一存裸 id：剥掉 alias/ 前缀（前缀随供应商动态变）。
-   *  只剥「已知 alias + /」开头的前缀——模型 id 本身可以含斜杠
-   *  （如 nvidia 的 `deepseek-ai/deepseek-v4-flash-0731`），用 lastIndexOf 会把
-   *  命名空间一起吃掉，后面请求必然 404。 */
-  /**
-   * 归一组合模型名为存储格式 `supplierId,modelId`。
-   * 面板提交的是「供应商 id + 模型 id」两两组合（或旧数据的裸 id），
-   * 这里只做清理与校验，不再剥掉前缀——精准调用靠的就是供应商 id。
-   */
+  /** 组合模型名只做 trim / 去空；格式由 `validModels` 校验，不做任何形态归一。 */
   private normalizeModelIds(models: string[]): string[] {
-    return models
-      .map((m) => m.trim())
-      .filter((m) => m !== '')
-      .map((m) => {
-        const comma = m.indexOf(',')
-        if (comma > 0) return m
-        // 旧形态：alias/modelId 或裸 modelId → 尽量归到 supplierId,modelId
-        const slash = m.indexOf('/')
-        if (slash <= 0) return m
-        const alias = m.slice(0, slash)
-        const modelId = m.slice(slash + 1)
-        const s = this.active.find((x) => x.getAlias() === alias)
-        return s === undefined ? modelId : `${s.id},${modelId}`
-      })
+    return models.map((m) => m.trim()).filter((m) => m !== '')
   }
 
   /** 创建组合（name 唯一，非 default）。选模型是降级链（按序尝试），无策略。 */
@@ -1169,12 +1146,11 @@ export class Router {
   }
 
   /**
-   * 处理 /v1/chat/completions。
-   * - model 命中组合名 → 在组合模型里按策略选一个，交给供应商；失败按回退顺序尝试剩余模型。
-   * - 否则 → 依次尝试供应商，直到某个返回 true（已写响应）或全部返回 false。
-   */
-  /**
    * 规范请求入口。
+   * - model 命中组合名 → 组合是降级链：按 `supplierId,modelId` 顺序精准尝试，
+   *   谁先服务成功就停；全灭返回 503。
+   * - 否则命中 `alias/model` 全名 → 别名反查供应商，精准调用该供应商。
+   * - 两者都不满足 → 直接 503，不遍历供应商兜底（严格图6拓扑）。
    *
    * @param res 真实的客户端响应。协议非 chat 时**不直接用它**，而是经
    *   `sink` 先收集再翻译（见 `protocol/entry.ts`）—— 因为 Router 只知道
@@ -1277,16 +1253,12 @@ export class Router {
     return await this.chatWithModel(req, res, `${s.id},${req.model}`, probe)
   }
 
-  /** 把 model 改写为组合选中的模型名后，找对应的供应商 + 账号（策略全在核心）。
-   *
-   *  `model` 形如 `supplierId,modelId`（组合的存储格式）：直接用 supplierId 定位，
-   *  不再挨个问供应商「这是不是你的模型」——精准调用，也避免同名模型串台。
-   *  兼容旧的裸 `modelId`（没有逗号）：降级为遍历，行为同以前。
-   */
   /**
+   * 按组合存储格式 `supplierId,modelId` 精准定位供应商 + 账号（策略全在核心）。
+   * 无逗号 = 配置错误，直接失败，不遍历兜底。
+   *
    * @param outTrace 可选出参：把这次调用的追踪信息带回去（组合据此判断
-   *   要不要「喘口气」再降级）。裸 id 遍历路径不填（多供应商混在一起，
-   *   失败状态没有单一归属）。
+   *   要不要「喘口气」再降级）。
    * @param firstByteDeadlineAt 这条腿的首字节截止时刻（绝对 ms）。同一条腿内的
    *   多个账号共享它——停滞是上游级的，按号各给一份会 11×60s 才轮到下一个模型。
    *   缺省 = 此刻起一份全新预算（直接调用路径只有这一条腿）。
@@ -1314,8 +1286,8 @@ export class Router {
     }
 
     // 图6 严格拓扑：组合/路由里的每个模型都必须带 `supplierId,modelId` 前缀。
-    // 无逗号 = 配置缺供应商前缀（旧版裸 id 遗留），不再遍历所有供应商兜底——
-    // 遍历会让拼错的/缺前缀的模型静默落到某个供应商上，更难查。直接判失败。
+    // 无逗号 = 配置错误，不遍历所有供应商兜底——遍历会让拼错的/缺前缀的模型
+    // 静默落到某个供应商上，更难查。直接判失败。
     if (supplierId === undefined) {
       const msg = `model ${JSON.stringify(model)} 缺供应商前缀（应为 supplierId,modelId）`
       this.logChat(req.model, msg, 0)

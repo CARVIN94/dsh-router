@@ -14,7 +14,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { codecOf } from './index.ts'
-import { PROTOCOL_IDS, type ChatEvent, type JsonObject } from './types.ts'
+import {
+  PROTOCOL_IDS, arr, obj, str,
+  type ChatEvent, type CodecSession, type JsonObject, type ProtocolCodec, type ProtocolId,
+} from './types.ts'
 import { StreamState, translateStream } from './stream.ts'
 
 /* ------------------------------------------------------------------ */
@@ -623,6 +626,64 @@ const CROSS_EVENTS: ChatEvent[] = [
   { type: 'finish', reason: 'tool-calls' },
 ]
 
+/**
+ * 从 B 形态请求体里按协议取出「工具声明名」与「工具结果文本」两个字段。
+ *
+ * 判据必须落到具体字段的值上：`blob.includes('ls')` 会被 `"false"` / 描述文案 /
+ * 模型名里的子串骗过，而这里取的是各家协议里工具声明与工具结果真正所在的槽位。
+ *
+ * 结果值统一归一成纯文本：A=gemini 的入站解码把工具结果裹成 JSON 字符串字面量
+ * （`gemini.ts` 的 `functionResponse` → `JSON.stringify(result)`），B 各协议会原样
+ * 带上这层引号。这是该路径既有的字段形状，不是本次的判据目标，取字段时解一层
+ * 再交给断言；判据盯着的是「工具结果字段是不是还在、值是不是对的」。
+ */
+function requestToolFacts(protocol: ProtocolId, body: JsonObject): { declared: unknown; result: unknown } {
+  const plain = (v: unknown): unknown =>
+    typeof v === 'string' && v.startsWith('"') && v.endsWith('"') ? JSON.parse(v) as unknown : v
+  switch (protocol) {
+    case 'chat': {
+      const declared = str(obj(obj(arr(body.tools)?.[0])?.function)?.name)
+      const result = (arr(body.messages) ?? []).map(obj).find((m) => m?.role === 'tool')?.content
+      return { declared, result: plain(result) }
+    }
+    case 'anthropic': {
+      const declared = str(obj(arr(body.tools)?.[0])?.name)
+      const blocks = (arr(body.messages) ?? []).flatMap((m) => arr(obj(m)?.content) ?? [])
+      const result = blocks.map(obj).find((b) => b?.type === 'tool_result')?.content
+      return { declared, result: plain(result) }
+    }
+    case 'responses': {
+      const declared = str(obj(arr(body.tools)?.[0])?.name)
+      const result = (arr(body.input) ?? []).map(obj).find((i) => i?.type === 'function_call_output')?.output
+      return { declared, result: plain(result) }
+    }
+    case 'gemini': {
+      const decls = arr(obj(arr(body.tools)?.[0])?.functionDeclarations) ?? []
+      const declared = str(obj(decls[0])?.name)
+      const parts = (arr(body.contents) ?? []).flatMap((c) => arr(obj(c)?.parts) ?? [])
+      const fr = parts.map(obj).map((p) => obj(p?.functionResponse)).find((x) => x !== undefined)
+      const result = obj(fr?.response)?.result
+      return { declared, result: plain(result) }
+    }
+  }
+}
+
+/** 解析一组完整 SSE 帧，交给指定协议的解码器翻回规范事件。 */
+function decodeSseFrames(codec: ProtocolCodec, frames: string[], session?: CodecSession): ChatEvent[] {
+  const back: ChatEvent[] = []
+  for (const frame of frames) {
+    const m = /^event: (.+)\ndata: ([\s\S]*)\n\n$/.exec(frame)
+    if (m === null) {
+      const d = /^data: ([\s\S]*)\n\n$/.exec(frame)
+      if (d !== null && d[1] !== '[DONE]') back.push(...codec.decodeFrame(d[1]!, undefined, session))
+      continue
+    }
+    if (m[2] === '[DONE]') continue
+    back.push(...codec.decodeFrame(m[2]!, m[1], session))
+  }
+  return back
+}
+
 test('★ 穷举请求路径：A 形态 → 规范 → B 形态，工具与工具结果都不丢', () => {
   for (const a of PROTOCOL_IDS) {
     for (const b of PROTOCOL_IDS) {
@@ -633,9 +694,9 @@ test('★ 穷举请求路径：A 形态 → 规范 → B 形态，工具与工�
       const canonical = codecOf(a).toChat(fa, CTX)
       // 规范 → B
       const fb = codecOf(b).fromChat(canonical, CTX)
-      const blob = JSON.stringify(fb)
-      assert.ok(blob.includes('ls'), `${a} → ${b}: 工具声明丢了`)
-      assert.ok(blob.includes('a.txt'), `${a} → ${b}: 工具结果丢了`)
+      const facts = requestToolFacts(b, fb)
+      assert.equal(facts.declared, 'ls', `${a} → ${b}: 工具声明丢了`)
+      assert.equal(facts.result, 'a.txt', `${a} → ${b}: 工具结果丢了`)
     }
   }
 })
@@ -655,24 +716,16 @@ test('★ 穷举响应路径：A 的帧 → 规范 → B 的帧，文本与工�
         ...ca.endFrames({ model: 'm', stream: true, finish: 'tool-calls' }, sa),
       ]
       // A 的帧 → 规范事件
-      const back: ChatEvent[] = []
-      for (const frame of framesA) {
-        const m = /^event: (.+)\ndata: ([\s\S]*)\n\n$/.exec(frame)
-        if (m === null) {
-          const d = /^data: ([\s\S]*)\n\n$/.exec(frame)
-          if (d !== null && d[1] !== '[DONE]') back.push(...ca.decodeFrame(d[1]!, undefined, sa))
-          continue
-        }
-        if (m[2] === '[DONE]') continue
-        back.push(...ca.decodeFrame(m[2]!, m[1], sa))
-      }
+      const back = decodeSseFrames(ca, framesA, sa)
       // 规范 → B 的帧（内容事件 + 收尾帧）
-      const out = [
+      const outFrames = [
         ...back.filter((e) => e.type !== 'finish' && e.type !== 'usage').flatMap((e) => cb.encodeFrame(e, sb)),
         ...cb.endFrames({ model: 'm', stream: true, finish: 'tool-calls' }, sb),
-      ].join('')
-      assert.ok(out.includes('hi'), `${a} → ${b}: 文本丢了`)
-      assert.ok(out.includes('ls'), `${a} → ${b}: 工具名丢了`)
+      ]
+      // B 的帧解析回规范事件：文本与工具调用必须按字段/值读得回来
+      const outEvents = decodeSseFrames(cb, outFrames, sb)
+      assert.equal(textOf(outEvents), 'hi', `${a} → ${b}: 文本丢了`)
+      assert.deepEqual(toolsOf(outEvents), [{ name: 'ls', args: '{"p":"/tmp"}' }], `${a} → ${b}: 工具名/参数丢了`)
     }
   }
 })

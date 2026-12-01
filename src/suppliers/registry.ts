@@ -21,6 +21,7 @@
  *   POST   /suppliers/:id/checkin                 签到所有链接（核心遍历 + 汇总）
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { readBodyLimited } from '../http-body.ts'
 import type { Router } from '../router/index.ts'
 import type { ModelWithEnabled, SupplierStatus } from '../router/types.ts'
 import type { SupplierConfigStore } from '../supplier-config.ts'
@@ -72,22 +73,16 @@ function guard(handler: (req: IncomingMessage, res: ServerResponse) => Promise<v
   }
 }
 
+/**
+ * 读请求体（带大小上限）。超限抛 `body_too_large`，由 `guard` 翻成 400。
+ *
+ * 实现在 {@link readBodyLimited}（全仓唯一一份）：**超限不掐连接** —— 掐了面板
+ * 只能看到一次断连，而不是能读懂的响应。
+ */
 async function readBody(req: IncomingMessage, limit = 64 << 10): Promise<string> {
-  const chunks: Buffer[] = []
-  let size = 0
-  return await new Promise((resolve, reject) => {
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length
-      if (size > limit) {
-        reject(new Error('body_too_large'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
-  })
+  const body = await readBodyLimited(req, limit)
+  if (body === undefined) throw new Error('body_too_large')
+  return body
 }
 
 function cap(set: Set<string>, key: string): boolean {

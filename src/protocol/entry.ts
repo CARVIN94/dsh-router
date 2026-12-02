@@ -14,6 +14,7 @@
  * 这里 + `protocol/` 下加一个模块，`src/index.ts` 只多一行 route。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { readBodyLimited } from '../http-body.ts'
 import { codecOf } from './index.ts'
 import { SseSplitter } from './sse.ts'
 import { StreamState } from './stream.ts'
@@ -360,24 +361,13 @@ export function translateChunk(state: StreamState, text: string): string[] {
 /* 小工具                                                             */
 /* ------------------------------------------------------------------ */
 
-/** 读请求体（带大小上限）。超限返回 undefined。 */
-function readBody(req: IncomingMessage, limit: number): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = []
-    let size = 0
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length
-      if (size > limit) {
-        req.destroy()
-        resolve(undefined)
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', () => resolve(undefined))
-  })
-}
+/**
+ * 读请求体（带大小上限）。超限返回 undefined —— `parseInbound` 据此给出 413。
+ *
+ * 实现在 {@link readBodyLimited}（全仓唯一一份）：**超限不掐连接**，否则客户端
+ * 只看到 `fetch failed`，拿不到 413 与 `request_too_large`。
+ */
+const readBody = readBodyLimited
 
 /**
  * 从 Gemini 的 URL 路径里取模型名。

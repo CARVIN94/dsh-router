@@ -34,6 +34,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { ROUTER_API_BASE, type RouterPeriod, clientIdentityOf } from './shared.ts'
+import { readBodyLimited } from './http-body.ts'
 import { Router } from './router/index.ts'
 import { RouterAdapter, type RouterAttachmentStore } from './llm/adapter.ts'
 import { KeysStore } from './keys.ts'
@@ -140,6 +141,18 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 /**
+ * /v1 系列入口允许的请求体上限（字节）。
+ *
+ * 为什么不是 8 MiB：长会话里历史图片每轮重新 base64 内联，累积量随会话长度
+ * 单调增长；8 MiB 对 computer-use / 多图会话来说太小，撞上就整轮失败。这里放宽到
+ * 32 MiB，并把「超限」变成一次可解释的 413（见 readBodyLimited）。
+ *
+ * base64 是 ASCII，所以字节数 ≈ 字符数：32 MiB 对应约 24 MiB 原始图片字节，
+ * 仍远低于宿主进程能承受的水位，同时留足余量给正常的多图会话。
+ */
+const MAX_CHAT_BODY_BYTES = 32 << 20
+
+/**
  * 每种协议的 error body 形状。
  *
  * 为什么必须有：非 chat 入口的 400/413/501 若照 OpenAI 的
@@ -157,22 +170,17 @@ function errBodyFor(protocol: 'anthropic' | 'responses' | 'gemini', message: str
   return { error: { message, type: 'api_error', code: 'invalid_request' } }
 }
 
-function readBody(req: IncomingMessage, limit: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let size = 0
-    req.on('data', (chunk: Buffer) => {
-      size += chunk.length
-      if (size > limit) {
-        reject(new Error('body_too_large'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
-  })
+/**
+ * 本文件里的请求体读取：超限抛 `body_too_large`，由调用点的 catch 翻成 413。
+ *
+ * 实现在 {@link readBodyLimited}（全仓唯一一份）—— **超限不掐连接**，见该模块
+ * 头部的说明。这里只把 `undefined` 转成本文件既有的 reject 契约，好让面板 API
+ * 那批 `JSON.parse(await readBody(req, 64 << 10))` 调用点不用改。
+ */
+async function readBody(req: IncomingMessage, limit: number): Promise<string> {
+  const body = await readBodyLimited(req, limit)
+  if (body === undefined) throw new Error('body_too_large')
+  return body
 }
 
 /** Plugin body. */
@@ -385,7 +393,7 @@ export function apply(rawContext: unknown): void {
   route('/v1/chat/completions', withV1Auth(async (req, res) => {
     let body: string
     try {
-      body = await readBody(req, 8 << 20)
+      body = await readBody(req, MAX_CHAT_BODY_BYTES)
     } catch {
       writeJson(res, 413, { error: { message: 'request body too large', type: 'api_error', code: 'request_too_large' } })
       return
@@ -429,7 +437,7 @@ export function apply(rawContext: unknown): void {
    */
   const enterProtocol = (protocol: 'anthropic' | 'responses' | 'gemini') => withV1Auth(async (req, res) => {
     const parsed = await parseInbound(req, protocol, {
-      limitBytes: 8 << 20,
+      limitBytes: MAX_CHAT_BODY_BYTES,
       modelFromPath: protocol === 'gemini' ? geminiModelFromPath(req.url ?? '') : undefined,
       // Gemini 的「流不流式」在 URL 尾部（:streamGenerateContent vs
       // :generateContent），body 里没有 stream 字段 —— 不认它，流式请求会被

@@ -306,6 +306,82 @@ function imagePlaceholder(attachmentId: string): string {
   return `[image omitted because the attached bytes could not be read; attachment ${attachmentId}]`
 }
 
+/**
+ * 单次请求体（JSON 字节）的软上限。超过它就把**最老的图片**换成占位文本。
+ *
+ * 为什么必须有：长会话里 computer-use / read_image 每轮都把历史里的截图重新
+ * base64 内联一遍，请求体随会话长度单调增长，最终撞上 /v1 的 body 上限 ——
+ * 一轮对话整个失败。而失败**没有必要**：那些老截图对当前这一步几乎无用，
+ * 模型真正需要的是最近几张。
+ *
+ * 官方 `dsh-llm-pi-ai` 适配器就是这么做的（provider 的 `maxRequestImageBytes`：
+ * 超预算就把最老的图换成文本占位）。本 adapter 之前只限制了**单张图**的字节
+ * （`MAX_REQUEST_BYTES`），对**总量**完全没有约束，于是多图长会话必然越界。
+ *
+ * 权衡是「信息 vs 可用性」：留几张最新的是有损但可用，整轮 413 是不可用。
+ * 每次替换都走 `log`，让「模型为什么没看见那张图」在日志里可查。
+ */
+export const MAX_REQUEST_BODY_BYTES = 6 * 1024 * 1024
+
+/** 被预算挤掉时写进历史的占位文本（稳定、可追溯回附件尾部片段）。 */
+function omittedImageText(fingerprint: string): string {
+  return `[image omitted to keep the request within the router body limit; attachment ${fingerprint}]`
+}
+
+/** JSON 字符数 → 字节数（非 ASCII 会 1 变多，不能直接用 length）。 */
+function jsonByteLength(text: string): number {
+  return typeof TextEncoder !== 'undefined'
+    ? new TextEncoder().encode(text).length
+    : Buffer.byteLength(text)
+}
+
+/**
+ * 按字节预算把**最老的**内联图片换成占位文本。
+ *
+ * 从最老往新替换（messages 顺序即时间顺序），直到整体落回预算内。只动
+ * `image_url` part：文本、tool 调用、tool 结果一概不碰。
+ *
+ * @param body 已组装好的 OpenAI 兼容请求体（原地修改 message 内容）。
+ * @param log 诊断出口（宿主 logger）。
+ * @returns 同一个 body。
+ */
+export function capRequestImages(body: Record<string, unknown>, log?: (msg: string) => void): Record<string, unknown> {
+  let total: number
+  try {
+    total = jsonByteLength(JSON.stringify(body))
+  } catch {
+    return body
+  }
+  if (total <= MAX_REQUEST_BODY_BYTES) return body
+  const messages = Array.isArray(body.messages) ? (body.messages as Array<{ content?: unknown }>) : []
+  const originals = total
+  let omitted = 0
+  for (const message of messages) {
+    if (total <= MAX_REQUEST_BODY_BYTES) break
+    const content = message.content
+    if (!Array.isArray(content)) continue
+    for (let i = 0; i < content.length; i += 1) {
+      if (total <= MAX_REQUEST_BODY_BYTES) break
+      const part = content[i] as { type?: unknown; image_url?: { url?: unknown } } | null
+      if (part === null || typeof part !== 'object' || part.type !== 'image_url') continue
+      const url = typeof part.image_url?.url === 'string' ? part.image_url.url : ''
+      const saved = jsonByteLength(JSON.stringify(part))
+      // data URI 里没有附件 id，用尾部片段做指纹：够定位，也不会把整串塞进历史。
+      const replacement = { type: 'text', text: omittedImageText(url.length > 0 ? url.slice(-32) : 'unknown') }
+      content[i] = replacement
+      total = total - saved + jsonByteLength(JSON.stringify(replacement))
+      omitted += 1
+    }
+  }
+  if (omitted > 0) {
+    log?.(
+      `请求体 ${(originals / 1048576).toFixed(2)}MB 超过 ${(MAX_REQUEST_BODY_BYTES / 1048576).toFixed(0)}MB 预算，` +
+      `已把最老的 ${omitted} 张图片换成占位文本（现 ${(total / 1048576).toFixed(2)}MB）`,
+    )
+  }
+  return body
+}
+
 /** 组装 wire 请求体。图片序列化需要读 attachments，故为异步。 */
 async function wireRequest(options: GenerateOptions, attachments: RouterAttachmentStore | undefined, log?: (msg: string) => void): Promise<Record<string, unknown>> {
   const messages = await wireMessages(options, options.system, attachments, log)
@@ -324,7 +400,7 @@ async function wireRequest(options: GenerateOptions, attachments: RouterAttachme
   if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens
   if (options.stop !== undefined) body.stop = options.stop
   applyReasoning(body, options.reasoningEffort)
-  return body
+  return capRequestImages(body, log)
 }
 
 /**

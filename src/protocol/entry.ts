@@ -18,8 +18,8 @@ import { readBodyLimited } from '../http-body.ts'
 import { codecOf } from './index.ts'
 import { SseSplitter } from './sse.ts'
 import { StreamState } from './stream.ts'
-import type { ChatEvent, JsonObject, ProtocolId } from './types.ts'
-import { str } from './types.ts'
+import type { JsonObject, ProtocolId } from './types.ts'
+import { obj, str } from './types.ts'
 
 /** 一次入站请求解析后的结果。 */
 export interface InboundRequest {
@@ -249,19 +249,30 @@ function finishJson(
   status: number,
   jsonBuf: string,
 ): void {
-  let events: ChatEvent[]
+  let parsed: JsonObject
   try {
-    events = codecOf('chat').decodeJson(JSON.parse(jsonBuf) as JsonObject)
+    parsed = JSON.parse(jsonBuf) as JsonObject
   } catch {
     // 上游给的不是 JSON（罕见的纯文本错误）→ 原样透传，别把它翻成 200
     sendHead(status, 'application/json; charset=utf-8')
     res.end(jsonBuf)
     return
   }
+  const events = codecOf('chat').decodeJson(parsed)
   const err = events.find((e) => e.type === 'error')
   if (err !== undefined && err.type === 'error') {
-    sendHead(502, 'application/json; charset=utf-8')
-    res.end(JSON.stringify(errBody(protocol, err.message)))
+    // 错误信封里的 code 属于**写出它的人**（本进程 Router，或上游自己）。
+    // 翻译成客户端协议外壳时必须把它带过去：Router 用 `no_healthy_supplier`
+    // 与 `invalid_model` / `invalid_request` 区分「等一会儿再试」和「改请求/改
+    // 配置」，抹成写死的 `upstream_error` 就等于在最后一层把语义换掉——issue
+    // #14 里 Codex 收到的正是被换掉的那个 code。
+    const code = str(obj(parsed.error)?.code)
+    // 状态码同理：head 已经提交过的就用它（Router 的 503 不能被这里改成 502）。
+    // 只有「上游 200 但 body 是个错误」这种没状态可沿用的情形才归 502——那是
+    // 网关视角的「上游给了不该给的东西」。
+    const httpStatus = status >= 400 ? status : 502
+    sendHead(httpStatus, 'application/json; charset=utf-8')
+    res.end(JSON.stringify(errBody(protocol, err.message, code, httpStatus)))
     return
   }
   const body = clientCodec.encodeJson(events, { model, stream: false })
@@ -293,15 +304,48 @@ function finishEmptyStream(
   res.end(new TextEncoder().encode(frames.join('')))
 }
 
-/** 每种协议的 error body 形状。 */
-function errBody(protocol: ProtocolId, message: string): unknown {
+/**
+ * 每种协议的 error body 形状。
+ *
+ * `code` 是写出这个错误的一方给的语义（`no_healthy_supplier` /
+ * `invalid_model` / `invalid_request`），必须**原样保留**进客户端协议的外壳：
+ * 客户端与网关的重试策略都按它判断「这次失败重发有没有意义」。只有根本没给
+ * code 的兜底（如上游自己吐了 200 + error body）才用 `upstream_error`。
+ *
+ * `status` 同理：Gemini 的 `error.code` 是 HTTP 状态码的镜像，必须给真实
+ * 状态（503 就是 503），不能写死 502——否则客户端看到的 code 与响应行不一致。
+ *
+ * **Anthropic 外壳的 `error.type` 按状态码映射**，不写死 `api_error`：Claude
+ * Code 的退避策略读的正是它——`invalid_request_error` 会被判成「改请求才能好」
+ * 而直接放弃（400 的确定性失败本该如此），`rate_limit_error` 才会进入退避重试。
+ * 把 400 写成 `api_error` 会让它对一条永远不会成功的请求反复重试。
+ *
+ * 503（`no_healthy_supplier`）仍写 `api_error`：Anthropic 有 `overloaded_error`
+ * 且客户端会对它退避，那个语义是「上游过载」；我们这里是「号都在冷却/没额度」，
+ * 用 `overloaded_error` 会让用户以为供应商挂了、去查上游。真正的可重试性由
+ * HTTP 503 表达，`error.message` 里写着具体原因。
+ */
+function errBody(protocol: ProtocolId, message: string, code?: string, status = 502): unknown {
   if (protocol === 'anthropic') {
-    return { type: 'error', error: { type: 'api_error', message } }
+    return { type: 'error', error: { type: anthropicErrorType(status), message } }
   }
   if (protocol === 'gemini') {
-    return { error: { code: 502, message, status: 'UNAVAILABLE' } }
+    const grpcStatus = status === 400 ? 'INVALID_ARGUMENT'
+      : status === 429 ? 'RESOURCE_EXHAUSTED'
+      : 'UNAVAILABLE'
+    return { error: { code: status, message, status: grpcStatus } }
   }
-  return { error: { message, type: 'api_error', code: 'upstream_error' } }
+  return { error: { message, type: 'api_error', code: code ?? 'upstream_error' } }
+}
+
+/** HTTP 状态 → Anthropic 的 `error.type`（与 `index.ts` 的 `errBodyFor` 同一套）。 */
+function anthropicErrorType(status: number): string {
+  if (status === 400) return 'invalid_request_error'
+  if (status === 401) return 'authentication_error'
+  if (status === 403) return 'permission_error'
+  if (status === 404) return 'not_found_error'
+  if (status === 429) return 'rate_limit_error'
+  return 'api_error'
 }
 
 /* ------------------------------------------------------------------ */

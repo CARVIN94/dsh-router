@@ -75,8 +75,17 @@ dsh-router 的对外面不止 OpenAI Chat Completions。四种协议**双向互�
 - Anthropic 的 `thinking.budget_tokens`(只保留为 reasoning 增量)
 - Anthropic 的 `mcp_servers` / `container` / `context_management`(客户端侧特性)
 - Responses 的 `previous_response_id` / `store`(我们的供应商契约是无状态的)
+- Responses 的 `input` 里没有 Chat 对应物的**条目**(`reasoning` / `item_reference` /
+  `web_search_call`…)：直接丢弃,**不许变成占位**(见下)
 - Responses 的 `include` / `text.format`(跨协议没有对应物)
 - Gemini 的 `safetySettings`
+
+**丢弃与占位的区别是 issue #14 的根因**。`toChat` 早先把 `inputItem()` 的返回值
+无条件 `push` 进 `messages`,而不认识的条目返回 `undefined` —— 一条 Codex 请求
+(带过思考,于是每轮重放 `reasoning` 条目)转出来是 `messages:[…,null,…]`,
+上游一律 400,组合逐腿全灭,客户端只看到 `all models unavailable`。补一个「空
+content 消息」也救不了:那只是把 null 换成一个上游同样会拒的形状。**没有对应物
+的条目必须消失。**
 
 ## 各协议的坑
 
@@ -92,6 +101,50 @@ dsh-router 的对外面不止 OpenAI Chat Completions。四种协议**双向互�
 Gemini 是唯一「名字和参数不同帧、参数还不可分」的:名字在 `functionCall.name`
 里,而规范形态的 `tool-args` 不带名字。所以 `gemini.ts` 需要 index↔name 映射,
 靠 `createSession()` 保证只在一条流内有效。
+
+### Responses 的流是**条目生命周期**,不是扁平 delta 流
+
+这是 Codex 接上来之后最容易踩的一个坑(issue #14):`response.output_text.delta`
+的每一帧都带 `output_index`,客户端按它把增量落到**已开启的条目**上;落不到就
+**丢**,不报错。所以只发 `response.created` 再发 delta 是协议里不存在的顺序 ——
+Codex 记 `OutputTextDelta without active item`,每个 delta 被丢,**答案空白而
+token 照花**。
+
+正确的开/闭是对称的:
+
+```
+response.created
+response.output_item.added      ← item 0 是 message
+response.content_part.added     ← 该 message 有一个 output_text 槽
+…response.output_text.delta…
+response.content_part.done      ← 带**整段**文本
+response.output_item.done       ← 带**整段**文本
+response.completed              ← status / usage 在这里
+```
+
+四条规矩,每条都对应一次真实的坏:
+
+1. **done 带整段文本,不是增量** → 文本必须攒进 `createSession()` 的会话态
+   (一条流一个,`StreamState` 建)。不实现 `createSession` 这份状态根本拿不到,
+   两个 done 永远发不出去(参考实现第一版就是这么错的)。
+2. **空流不发 done** → 没有任何 delta 时没有条目要关,发了会让客户端以为收到
+   一个空回复。空流只发 `created` + `completed`。
+3. **编号只有一个来源**。message 条目占 `output_index: 0`(`startFrames` 每条流
+   都开它),工具条目**按开过的顺序**从 1 起编号 —— 不能直接用 Chat 的
+   `tool_calls[].index`:那个只在 OpenAI 原生路径上连续,跨协议来的规范事件不保证,
+  跳号会让 `response.completed.output` 变成稀疏数组,序列化时中间是 `null`,
+   客户端遍历取 `.type` 就崩。编号分配收在 `toolSlot()` 一个函数里,
+   `output_item.added` / `function_call_arguments.delta` / `completed.output`
+   三处共用。
+4. **`item.id` 与 `call_id` 不是一个东西**。`item.id`(`fc_<slot>`)是条目的身份,
+   delta 帧的 `item_id` 靠它关联,三处必须同一个值;`call_id` 是**模型给的调用 id**,
+   客户端拿 `function_call_output.call_id` 回来对账。把上游给的 id 塞进 `item.id`,
+   参数增量就落到虚空 —— 与第 3 条同属「引用落不到条目上」这一类失败。
+
+`reasoning` 的 delta (`response.reasoning_summary_text.delta`) 目前**不开条目**。
+它与文本是交错到达的(想→答→想→答),给它开条目就要在整条流里维护一个「下一个
+可用 index」的分配器并让文本/工具也走它,改动面远大于收益;而 reasoning 摘要是
+可丢弃的旁支,丢了不影响最终答案。**知道这是残留风险,别当成已解决。**
 
 ### 收尾:四种词汇
 
@@ -192,7 +245,18 @@ Anthropic 的 `message_delta` 是**收尾帧**：`stop_reason` 与 `output_token
   有没有绕过 sink、四条入站路由是否都注册、Gemini 路径的流式意图与模型名是否
   真接进了 `parseInbound`、以及 Anthropic 收尾帧是否只发一次且带真用量。
 
+- **`error-envelope.test.ts`** —— 错误**出口**:Router 写的 `error.code` 与状态码
+  经过协议翻译后必须**原样到客户端**(`no_healthy_supplier` / `invalid_model` /
+  `invalid_request` 三者不许被换成写死的 `upstream_error`,503 不许被换成 502),
+  以及 Gemini 的 `error.code` / Anthropic 的 `error.type` 与真实状态码一致。
+
 为什么都要:编解码器正确 ≠ 接线正确。`finishJson` 曾经把 Router 写的
 **Chat 形态**用**客户端 codec** 去解(`choices` 字段根本不存在)—— 编解码器
 各自都是对的,但客户端拿到 200 + 空内容。静默错,只有端到端能抓到。上面五条
 接线坑则说明:**光有端到端也不够**,接线错误会让端到端测不到(路由根本没命中)。
+
+最后一条(`error-envelope`)是 issue #14 补的:Router 侧写对了 503 +
+`no_healthy_supplier`,**翻译层在最后一跳把 code 换成 `upstream_error`**,
+于是 Codex 拿到的错误既说不出原因、也没有可据此判断「该不该重试」的语义。
+只测 Router 或只测翻译层都抓不住这种错 —— 它必须端到端。
+

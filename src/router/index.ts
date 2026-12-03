@@ -27,8 +27,155 @@ interface ChatTrace {
   lastError?: string
   /** 最后一次失败的状态（组合据此判断要不要「喘口气」再降级）。 */
   lastState?: AccountState
+  /** 本次失败的**性质**（决定出口给 4xx 还是 503，见 {@link FailureKind}）。 */
+  lastKind?: FailureKind
+  /**
+   * 这条腿内**每个号各自**的失败（`uid: 原因`，按尝试顺序）。
+   *
+   * 为什么不能只留 `lastError`：一条腿里可以有多个号各自给出不同的答案
+   * （a1 说 `bad_request`、a2 说 `quota`）。只留最后一个会把前一个更重要的
+   * 答案抹掉——那正是 issue #14 里「原因说不出来」的另一半。出口把它们全带上，
+   * 用户才能判断「我的 body 有问题」而不是「这条腿只是恰好最后一个号没额度」。
+   */
+  failures?: string[]
+  /**
+   * 这条腿里出现过的失败性质（逐号累积）。
+   *
+   * 与 {@link failures} 成对：a1 说 `bad_request`、a2 说 `quota` 时，腿的性质
+   * 必须是 `invalid_request`（确定性失败），而不是「最后一个号怎么说」。
+   */
+  kinds?: FailureKind[]
   /** 本次选号的理由（诊断「为什么没粘住原号」）。 */
   pickWhy?: string
+}
+
+/**
+ * 这次失败是「调用方的错」还是「服务暂不可用」——出口据此选 HTTP 状态码。
+ *
+ * 判据只有一个：**同一个请求原样重发，有没有可能得到不同结果**。
+ *
+ *   - `invalid_model`：模型名不可路由（缺 `supplierId,modelId` 前缀、供应商
+ *     不存在或已关闭、组合为空、上游不认识这个名字）。重发一万次也是同一个
+ *     答案，而且客户端改写模型名就能自救。
+ *   - `invalid_request`：请求体本身被上游拒收（`bad_request`：参数错、
+ *     图片格式不认、tool_call 配对断裂、issue #14 那种 `messages` 里混进
+ *     null）。同样是同一个请求的同一个答案。
+ *   - `unavailable`：账号在冷却 / 额度用完 / 凭证失效 / 上游抖动。等冷却窗口
+ *     过了就可能好——只有这一类才配 503。
+ *
+ * 为什么必须分：503 会邀请客户端重试、让用户干等，而上面两类重试永远不会
+ * 成功。2026-11-10 horizon-one 把不可路由的 model 从 503 改成 400 的判据
+ * 就是这句「重试永远不会成功」（`427a3f0`）。反过来，把「账号都在冷却」
+ * 说成 400 会让客户端直接报错给用户，明明等一会儿就好。
+ */
+type FailureKind = 'invalid_model' | 'invalid_request' | 'unavailable'
+
+/** 一条腿的失败（出口据此拼出「为什么全灭」，并在消息里带上游原话）。 */
+interface LegFailure {
+  /** 腿的标识（组合里是 `supplierId,modelId`，直调是 `alias/model`）。 */
+  leg: string
+  kind: FailureKind
+  /** 这条腿里每个号各自的失败（`uid: 原因`，按尝试顺序）；无账号供应商则是一条。 */
+  reasons: string[]
+}
+
+/**
+ * 一条腿的失败原因，拼成一段给客户端看的文字。
+ *
+ * 单号时与旧格式一致（`uid: 原因` / `原因`），多号时逐个列出——**不能只留最后一个
+ * 号的原因**：a1 说 `bad_request`、a2 说 `quota` 时，用户要看到的是「我的请求体
+ * 被拒」，而按「最后一个号」写就只剩「额度用完」，引导他去充值。
+ *
+ * 去重：号数多时同一个上游错误会重复很多行，去重后才读得下去（顺序保留）。
+ */
+function reasonsOf(reasons: readonly string[]): string {
+  const seen = new Set<string>()
+  const kept: string[] = []
+  for (const r of reasons) {
+    if (r === '' || seen.has(r)) continue
+    seen.add(r)
+    kept.push(r)
+  }
+  return kept.length === 0 ? 'no account' : kept.join(' / ')
+}
+
+/**
+ * 记一个号的失败：状态 + 性质 + 原因 + 逐号原因清单，**一处写入**。
+ *
+ * 收成一处是因为这五件事必须一起发生 —— 只写其中几件就是本仓反复踩过的
+ * 假诊断（下游按 `lastKind` 选状态码、按 `failures` 写消息，两边对不上时
+ * 用户看到的就是「原因与结论互相矛盾」）。
+ */
+function noteLegFailure(trace: ChatTrace, who: string, state: AccountState, message: string): void {
+  trace.lastState = state
+  trace.lastKind = failureKindOfState(state)
+  trace.lastError = `${state}: ${message}`
+  ;(trace.failures ??= []).push(`${who}: ${state}: ${message}`)
+  ;(trace.kinds ??= []).push(trace.lastKind)
+}
+
+/**
+ * 一条腿的原因清单：逐号的失败（有的话）优先，否则退回 `lastError`。
+ *
+ * 两个来源都要接住 —— 无账号供应商、`onlyUid` 选不中、预算耗尽这些路径
+ * 只写了 `lastError`（它们根本没有「多个号」这回事）。
+ */
+function legReasons(trace: ChatTrace, fallback?: string): string[] {
+  if (trace.failures !== undefined && trace.failures.length > 0) return trace.failures
+  return [trace.lastError ?? fallback ?? 'no account']
+}
+
+/**
+ * 一条腿的失败性质 —— **腿内每个试过的号都给出了确定性拒绝**才算确定性失败。
+ *
+ * 为什么要求「每个」而不是「有一个」：`bad_request` 的判定结果可以绑定在号上
+ * （WorkBuddy 11128 的渠道闸就是：同一份 body 一个号拒、另一个号正常服务）。
+ * 所以「a1 说 bad_request、a2 说额度用完」并不能证明这个请求体是坏的 —— a1 可能
+ * 只是被自己的闸挡住，而 a2 根本没读到 body 就出局了。这时诚实的结论是
+ * 「稍后重试可能好」，但消息里仍要把 a1 的原话带上（用户才看得到那条线索）。
+ *
+ * 反过来，整条腿的号都拒收同一个 body，就没有「换个号试试」的余地了 ——
+ * 这正是 issue #14：Codex 的请求体里混进 null，每家供应商都 400。
+ */
+function legKind(trace: ChatTrace, fallback: FailureKind): FailureKind {
+  const kinds = trace.kinds
+  if (kinds === undefined || kinds.length === 0) return trace.lastKind ?? fallback
+  if (kinds.every((k) => k === 'invalid_request')) return 'invalid_request'
+  if (kinds.every((k) => k === 'invalid_model')) return 'invalid_model'
+  // 混着「请求被拒」与「号不可用」：结论只能是「等一下再试」，不能替上游断言
+  // 这个 body 一定非法。
+  return 'unavailable'
+}
+
+/**
+ * 上游给的状态 → 失败性质。
+ *
+ * `bad_request` 与 `no_such_model` 都不是账号的健康问题，而是这次请求本身
+ * 不可能成功：前者是 body 不合法，后者是这个供应商根本不服务这个模型名。
+ * 其余（冷却、额度、凭证、抖动…）都归「稍后重试」。
+ */
+function failureKindOfState(state: AccountState | undefined): FailureKind {
+  if (state === 'bad_request') return 'invalid_request'
+  if (state === 'no_such_model') return 'invalid_model'
+  return 'unavailable'
+}
+
+/**
+ * 一串腿的失败里**优先级最高**的那一类，决定出口状态码。
+ *
+ * 顺序不是随意的：`invalid_request` 最有信息量（上游原话能告诉用户 body 哪里
+ * 不对），其次是模型名不可路由（改配置就能好）；两者都是确定性失败，压在
+ * 「暂不可用」前面——否则一条腿在冷却就会把「你的请求体是坏的」盖成 503，
+ * 而用户照着 503 只会反复重试（issue #14 正是如此）。
+ *
+ * 一条腿都没走（组合里没有模型）也算不可路由：那是配置问题，不是服务故障。
+ */
+function dominantKind(failures: readonly LegFailure[]): FailureKind {
+  if (failures.length === 0) return 'invalid_model'
+  for (const kind of ['invalid_request', 'invalid_model'] as const) {
+    if (failures.some((f) => f.kind === kind)) return kind
+  }
+  return 'unavailable'
 }
 
 /**
@@ -1148,9 +1295,10 @@ export class Router {
   /**
    * 规范请求入口。
    * - model 命中组合名 → 组合是降级链：按 `supplierId,modelId` 顺序精准尝试，
-   *   谁先服务成功就停；全灭返回 503。
+   *   谁先服务成功就停；全灭时按失败性质给 400 或 503（见 {@link FailureKind}）。
    * - 否则命中 `alias/model` 全名 → 别名反查供应商，精准调用该供应商。
-   * - 两者都不满足 → 直接 503，不遍历供应商兜底（严格图6拓扑）。
+   * - 两者都不满足 → 直接失败（400 `invalid_model`），不遍历供应商兜底
+   *   （严格图6拓扑）。
    *
    * @param res 真实的客户端响应。协议非 chat 时**不直接用它**，而是经
    *   `sink` 先收集再翻译（见 `protocol/entry.ts`）—— 因为 Router 只知道
@@ -1195,6 +1343,11 @@ export class Router {
     const combo = this.comboByName(req.model)
     if (combo) {
       // 组合 = 降级链：从第一个模型起顺序尝试，谁先服务成功就停。
+      //
+      // 每条腿的失败都留档：全灭时要能回答「为什么全灭」。只给一句
+      // `all models unavailable` 是 issue #14 里用户看到的全部信息——他既
+      // 分不清是额度用完（等一会儿）还是模型名写错（改配置），只能干猜。
+      const failures: LegFailure[] = []
       for (let i = 0; i < combo.models.length; i++) {
         const model = combo.models[i]
         if (model === undefined) continue
@@ -1209,14 +1362,14 @@ export class Router {
           settle(true)
           return
         }
+        failures.push({ leg: model, kind: trace.lastKind ?? 'unavailable', reasons: legReasons(trace) })
         // 瞬时故障：先给上游一个恢复窗口再换下一个模型。否则过载的上游
         // 会被整个组合在几毫秒内依次打穿 —— 最后一次失败就是全灭 503。
         if (trace.lastState !== undefined && isTransient(trace.lastState) && i < combo.models.length - 1) {
           await new Promise((r) => setTimeout(r, TRANSIENT_SETTLE_MS))
         }
       }
-      settle(false, 'combo: all models unavailable')
-      writeJson(out, 503, openAIError('no_healthy_supplier', `combo ${JSON.stringify(req.model)}: all models unavailable`))
+      this.failRequest(out, req.model, `combo ${JSON.stringify(req.model)}: all models unavailable`, failures, settle)
       return
     }
     // 直接调用：模型全名 = alias/model。用别名反查供应商，精准调用。
@@ -1227,30 +1380,88 @@ export class Router {
     const alias = slash > 0 ? req.model.slice(0, slash) : ''
     const target = alias === '' ? undefined : this.supplierByAlias(alias)
     if (target !== undefined) {
-      const served = await this.chatWithTarget(target, req, out, probe)
+      const trace: ChatTrace = { attempts: 0 }
+      const served = await this.chatWithTarget(target, req, out, probe, trace)
       if (served) {
         settle(true)
         return
       }
-      settle(false, `supplier ${target.id}: all accounts unavailable`)
-      writeJson(out, 503, openAIError('no_healthy_supplier', `supplier ${JSON.stringify(target.id)}: all accounts unavailable`))
+      this.failRequest(
+        out,
+        req.model,
+        `supplier ${JSON.stringify(target.id)}: all accounts unavailable`,
+        [{ leg: req.model, kind: trace.lastKind ?? 'unavailable', reasons: legReasons(trace) }],
+        settle,
+      )
       return
     }
-    const served = await this.chatWithModel(req, out, req.model, probe)
+    const trace: ChatTrace = { attempts: 0 }
+    const served = await this.chatWithModel(req, out, req.model, probe, trace)
     if (served) {
       settle(true)
       return
     }
-    settle(false, 'all suppliers unavailable')
-    writeJson(out, 503, openAIError('no_healthy_supplier', 'all suppliers unavailable'))
+    this.failRequest(
+      out,
+      req.model,
+      `model ${JSON.stringify(req.model)} 无法路由`,
+      [{ leg: req.model, kind: trace.lastKind ?? 'invalid_model', reasons: legReasons(trace) }],
+      settle,
+    )
+  }
+
+  /**
+   * 全灭出口：把「为什么失败」变成客户端能读懂的状态码 + 消息。
+   *
+   * 三件事必须同时成立，缺一条这个出口就在说假话：
+   *
+   *   1. **状态码说性质**。确定性失败（请求被上游拒、模型名不可路由）给 400，
+   *      只有「账号都在冷却/额度用完，等一会儿可能就好」才给 503。把所有失败
+   *      压成 503 的后果就是 issue #14：客户端拿到 `all models unavailable`，
+   *      照着它反复重试，而真因是请求体里混进了 null —— 重试一万次都不会变。
+   *   2. **消息带原因**。每条腿一段 `<supplierId,modelId>: <上游原话>`，一眼
+   *      能分出额度用完 / 冷却中 / 模型名写错 / 请求被拒。上游原话必须留下：
+   *      用户能照着它改请求体（`messages[2] is null` 这种话我们编不出来）。
+   *   3. **code 与状态码一致**。`no_healthy_supplier` 只配 503，
+   *      `invalid_request` / `invalid_model` 只配 400 —— `llm/adapter.ts` 的
+   *      `isDeterministicRouterError` 按这一对判断「重发有没有意义」，
+   *      两边错位会让宿主的重试策略整个反过来。
+   *
+   * @param head 已经写好的那半句（`combo "x": all models unavailable`）。
+   * @param failures 每条腿的失败；空数组 = 一条腿都没走（组合里没有模型）。
+   */
+  private failRequest(
+    out: ServerResponse,
+    reqModel: string,
+    head: string,
+    failures: readonly LegFailure[],
+    settle: (ok: boolean, error?: string) => void,
+  ): void {
+    const kind = dominantKind(failures)
+    const detail = failures.length === 0
+      ? '组合里没有任何模型'
+      : failures.map((f) => `${f.leg}: ${reasonsOf(f.reasons)}`).join('；')
+    const status = kind === 'unavailable' ? 503 : 400
+    const code = kind === 'unavailable'
+      ? 'no_healthy_supplier'
+      : kind === 'invalid_request' ? 'invalid_request' : 'invalid_model'
+    this.logChat(reqModel, `全灭 ${status} ${code}: ${detail}`, 0)
+    settle(false, `${code}: ${detail}`)
+    writeJson(out, status, openAIError(code, `${head} (${detail})`))
   }
 
   /** 调指定供应商。
    *  模型名**原样**传给插件（不在这剥 alias/）——插件自己认得自己的别名
    *  （如 traework 会剥第一段）。核心在这剥就会剥两次，把模型 id 里的
    *  命名空间（如 org/name）吃掉。 */
-  private async chatWithTarget(s: Supplier, req: ChatRequest, res: ServerResponse, probe?: UsageProbe): Promise<boolean> {
-    return await this.chatWithModel(req, res, `${s.id},${req.model}`, probe)
+  private async chatWithTarget(
+    s: Supplier,
+    req: ChatRequest,
+    res: ServerResponse,
+    probe?: UsageProbe,
+    outTrace?: ChatTrace,
+  ): Promise<boolean> {
+    return await this.chatWithModel(req, res, `${s.id},${req.model}`, probe, outTrace)
   }
 
   /**
@@ -1291,6 +1502,10 @@ export class Router {
     if (supplierId === undefined) {
       const msg = `model ${JSON.stringify(model)} 缺供应商前缀（应为 supplierId,modelId）`
       this.logChat(req.model, msg, 0)
+      if (outTrace !== undefined) {
+        outTrace.lastKind = 'invalid_model'
+        outTrace.lastError = msg
+      }
       return false
     }
     // 精准：只调这一个供应商。查不到就是配置错了，直接失败（不遍历兜底）
@@ -1302,6 +1517,11 @@ export class Router {
         ? `supplier ${JSON.stringify(supplierId)} 已关闭`
         : `supplier ${JSON.stringify(supplierId)} 不存在`
       this.logChat(req.model, reason, 0)
+      // 两者都是调用方的配置问题：改组合/开开关就好，重发不会变。
+      if (outTrace !== undefined) {
+        outTrace.lastKind = 'invalid_model'
+        outTrace.lastError = reason
+      }
       return false
     }
     const t0 = Date.now()
@@ -1311,6 +1531,10 @@ export class Router {
       outTrace.attempts = trace.attempts
       outTrace.lastError = trace.lastError
       outTrace.lastState = trace.lastState
+      // 性质与原因清单按**整条腿**收口（腿内多个号可以有不同答案），出口据此
+      // 选状态码、拼消息，两处读的必须是同一份结论。
+      outTrace.lastKind = legKind(trace, 'unavailable')
+      outTrace.failures = legReasons(trace)
     }
     this.logChat(req.model, served
       ? `${s.id}/${modelId} (${trace.uid ?? '?'}) ok${trace.attempts > 0 ? ` 重试${trace.attempts}次` : ''}${trace.pickWhy !== undefined ? ` [选号: ${trace.pickWhy}]` : ''}`
@@ -1359,9 +1583,11 @@ export class Router {
     if (s.accounts !== undefined && s.accounts().length === 0) {
       const r = await chatOnce('', req.lv ?? 'auto', req)
       if (!r.ok) {
-        // 模型不属于本供应商、或请求本身被上游拒收：换供应商，不记账
+        // 模型不属于本供应商、或请求本身被上游拒收：换供应商，**不记账**
+        //（不是账号的错），但原因要留档——没有账号池就没有「下一个号」可走，
+        // 这条腿到此为止，全灭出口要靠这份原因说清是哪种失败（4xx 还是 503）。
+        if (trace !== undefined) noteLegFailure(trace, '(no-account)', r.state, r.message)
         if (r.state === 'no_such_model' || r.state === 'bad_request') return false
-        if (trace !== undefined) trace.lastState = r.state
         pool.noteFailure('', req.model, r.state, r.message)
         return false
       }
@@ -1409,6 +1635,10 @@ export class Router {
           trace.lastState = 'unknown'
           trace.lastError = `连接 ${JSON.stringify(onlyUid)} 不存在（可能已被删除）`
         }
+        // 一个号都没试成（全池冷却/额度用完/凭证失效）：把账号池自己的判断
+        // 带出去。没有这句话，单供应商全灭就只剩一句 `all accounts unavailable`，
+        // 用户分不清是「都在冷却，等一会儿」还是「这个号根本没额度了」。
+        if (trace !== undefined && trace.lastError === undefined) trace.lastError = pool.lastWhy
         return false
       }
       // 腿的首字节预算已经耗尽：不再调下一个号。停滞是上游级的，剩下那些号
@@ -1416,6 +1646,10 @@ export class Router {
       const left = firstByteDeadlineAt - Date.now()
       if (left <= 0) {
         if (trace !== undefined) {
+          // 只记「预算用完了」这件事本身。这次失败**是什么性质**由出口统一判
+          // （见 `legKind`）：它按这条腿试过的每个号的答案收口，所以这里覆盖
+          // lastState/lastKind 也不会把某个号已经说过的 `bad_request` 冲掉——
+          // 那正是「400 被说成稍后重试」的老坑。
           trace.lastState = 'transport'
           trace.lastError = 'first-byte budget exhausted'
         }
@@ -1425,24 +1659,32 @@ export class Router {
       tried.add(uid)
       const r = await chatOnce(uid, req.lv ?? 'auto', req)
       if (!r.ok) {
-        // 模型不属于本供应商、或请求本身被上游拒收：整个供应商都跳过，
-        // 换号重试没有意义，也不能记在账号头上（否则无关账号会被冷掉）。
-        // bad_request（如 tool_call 配对断裂、图片格式不认）对每个号结果相同，
-        // 冷号只会把一次「请求有问题」放大成「这个模型谁都别用」。
-        if (r.state === 'no_such_model' || r.state === 'bad_request') {
-          if (trace !== undefined) {
-            trace.lastError = r.state
-            trace.lastState = r.state
-          }
+        if (r.state === 'no_such_model') {
+          // 这个供应商不服务这个模型名：对池里**每个号**都是同一个答案，
+          // 继续换号只是白打上游。整条腿判死。
+          if (trace !== undefined) noteLegFailure(trace, uid, r.state, r.message)
           return false
+        }
+        if (r.state === 'bad_request') {
+          // 请求被上游拒收：**不能判死整条腿**，但也不能冷号。
+          //
+          // 不判死的理由（horizon-one d5c3514 实测，WorkBuddy 11128 渠道校验）：
+          // 这类闸读的是请求内容，可判定结果绑定在号上——同一份 body 在 k8661
+          // 上被 11128 拒，在 cb-7/cb-16/cb-11/cb-5/cb-14 上全部 200，被拒的号
+          // 随后还升级成 11140「账号被风控」。把一条腿判死，等于把一个号的
+          // 局部闸门放大成「这个模型谁都别用」——issue #14 的组合全灭正是这么来的。
+          //
+          // 不冷号的理由：状态描述的是请求，不是账号的健康。冷掉一个健康号，
+          // 下一个请求就得少一个号可用。
+          if (trace !== undefined) noteLegFailure(trace, uid, r.state, r.message)
+          continue
         }
         pool.noteFailure(uid, req.model, r.state, r.message, r.resetAt)
         // 故障切走：下次选号会换号，旧块的驻留计数不再适用（前缀归属变了）
         pool.dropBlock(req.model)
         if (trace !== undefined) {
           trace.attempts += 1
-          trace.lastState = r.state
-          trace.lastError = `${r.state}: ${r.message}`
+          noteLegFailure(trace, uid, r.state, r.message)
         }
         continue
       }
@@ -1469,8 +1711,7 @@ export class Router {
       pool.noteFailure(uid, req.model, 'transport', 'stream failed before first byte')
       if (trace !== undefined) {
         trace.attempts += 1
-        trace.lastState = 'transport'
-        trace.lastError = 'stream failed before first byte'
+        noteLegFailure(trace, uid, 'transport', 'stream failed before first byte')
       }
     }
   }

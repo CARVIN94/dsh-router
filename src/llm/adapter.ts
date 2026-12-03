@@ -842,24 +842,41 @@ export class RouterAdapter extends LlmAdapter {
  * 重试一次都不发生（dsh-llm-retry 的判定：`!policy.retryableCodes.includes(
  * failure.code)` → 直接放行不重试）。
  *
- * 只认 `/v1` 自己写死的 503 信封 `no_healthy_supplier`——出口就在本进程
- * `router/index.ts`（combo/直连/all-suppliers 三处，全部只有这一个 code）。
- * 此刻再重发，结果只是把每条腿又全打一遍（每个失败供应商 6× 上游请求）+
- * backoff 干等 ~12 秒，然后同一个 503：腿冷却是时间函数，不是请求函数，
- * 重试无济于事。等冷却窗口过了，宿主下一次真实请求自然成功。
+ * 两种确定性失败，出口都在本进程 `router/index.ts`：
  *
- * 只信 JSON `error.code` 字段：万一 detail 截断（:748 切到 200 字符）或
- * body 不是 JSON（异常穿透时宿主 webServer 兜底的是**空 body** 400），保守
- * 落回 `TRANSPORT`——错判成不可重试的代价（少一次重试）远小于错判成可重试
- * 的代价（每层都白打 6× 请求）。
+ *   - **503 + `no_healthy_supplier`**：组合/直连全灭。此刻再重发，结果只是把
+ *     每条腿又全打一遍（每个失败供应商 6× 上游请求）+ backoff 干等 ~12 秒，
+ *     然后同一个 503：腿冷却是时间函数，不是请求函数，重试无济于事。
+ *   - **400 + `invalid_model` / `invalid_request`**：模型名不可路由，或请求体
+ *     被上游拒。这一类连「换个时间会好」都不成立——重发一万次都是同一个 400，
+ *     唯一能让它变的是调用方改写请求或配置。归 `TRANSPORT`（可重试）会让宿主
+ *     把同一条坏请求再打 5 次，既拖慢报错又不解决任何问题。
+ *
+ * 判据只看 `error.code`，**不看状态码猜语义**：503 不是我们的信封（别的中间件、
+ * 或本进程被截断）仍保守归可重试——错判成不可重试的代价（少一次重试）远小于
+ * 错判成可重试的代价（每层都白打 6× 请求）。
+ *
+ * code 用「解析整份 JSON，失败再用正则捞」两段：信封的 `code` 排在 `message`
+ * 之后，而全灭消息现在会带出每条腿的原因（可能一两百字符），按前缀切片解析会
+ * 把 code 切掉、于是确定性失败被误判成可重试。
  */
 function isDeterministicRouterError(status: number, detail: string): boolean {
-  if (status !== 503) return false
+  const code = errorCodeOf(detail)
+  if (code === undefined) return false
+  if (status === 503) return code === 'no_healthy_supplier'
+  if (status === 400) return code === 'invalid_model' || code === 'invalid_request'
+  return false
+}
+
+/** 从错误 body 里取 `error.code`；不是 JSON 就退回正则捞（防前缀截断）。 */
+function errorCodeOf(detail: string): string | undefined {
+  // 上限只为挡住病态大 body：本进程的信封只有几百字节
+  const text = detail.length > 64 << 10 ? detail.slice(0, 64 << 10) : detail
   try {
-    const j = JSON.parse(detail.slice(0, 200)) as { error?: { code?: unknown } }
-    return j.error?.code === 'no_healthy_supplier'
+    const j = JSON.parse(text) as { error?: { code?: unknown } }
+    return typeof j.error?.code === 'string' ? j.error.code : undefined
   } catch {
-    return false
+    return /"code"\s*:\s*"([^"]+)"/.exec(text)?.[1]
   }
 }
 

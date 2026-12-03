@@ -699,6 +699,59 @@ test('/v1 全灭 503 归 CLIENT 不可重试；500 与非信封 503 仍可重试
   }
 })
 
+/**
+ * 为什么要有这一组：`/v1` 在 2026-12 起对**确定性失败**回 400（`invalid_model`：
+ * 模型名不可路由；`invalid_request`：请求体被上游拒）。这两类与全灭 503 是同一
+ * 个性质——重发不会变——所以也必须归 `CLIENT`。漏掉它们的后果很具体：宿主把
+ * 同一条坏请求再打 5 次（每次都是 400），用户多等十几秒才看到真正有用的那一句
+ * 「你的请求体哪里不对」。
+ *
+ * 对照面：400 但不是这两个 code（如鉴权 401 之外宿主自己兜的 400、上游转发的
+ * 400）仍归 `TRANSPORT`——我们只对本进程写死的信封下断言。
+ */
+test('/v1 确定性 4xx（invalid_model / invalid_request）也归 CLIENT 不可重试', async () => {
+  const { RouterAdapter: RA } = await import('./adapter.ts')
+  const cases = [
+    [400, JSON.stringify({ error: { message: 'model "x" 缺供应商前缀（应为 supplierId,modelId）', type: 'api_error', code: 'invalid_model' } }), 'CLIENT'] as const,
+    [400, JSON.stringify({ error: { message: 'combo "deepseek": all models unavailable (a,m1: bad_request: messages[2] is null)', type: 'api_error', code: 'invalid_request' } }), 'CLIENT'] as const,
+    // 非本进程信封的 400：保守可重试
+    [400, '{"error":{"code":"invalid_request_error"}}', 'TRANSPORT'] as const,
+    [400, 'upstream 400 without json', 'TRANSPORT'] as const,
+  ] as const
+  for (const [status, body, want] of cases) {
+    globalThis.fetch = (async () => new Response(body, { status })) as typeof fetch
+    const adapter = new RA('http://x', { comboModels: async () => [] })
+    let code = ''
+    try {
+      for await (const _c of adapter.stream({ model: 'm', messages: [], signal: AbortSignal.timeout(3000) } as never)) void _c
+    } catch (e) { code = (e as { code?: string }).code ?? '' }
+    assert.equal(code, want, `HTTP ${status} body=${body.slice(0, 60)}…`)
+  }
+})
+
+test('全灭信封带出每条腿的原因后仍被判为确定性失败（code 不在前 200 字符里也认得出）', async () => {
+  // 消息里现在会拼上每条腿的原因，长度轻易超过 200 字符；旧实现按
+  // `detail.slice(0, 200)` 解析 JSON，切在 message 中间就解析失败 → 落回
+  // TRANSPORT → 白重试。判据只看 code，不看它排在哪。
+  const { RouterAdapter: RA } = await import('./adapter.ts')
+  const long = 'quota: Your requests have exceeded the quota for this plan, reset at 2026-12-03 08:00 (+08:00)'
+  const body = JSON.stringify({
+    error: {
+      message: `combo "deepseek": all models unavailable (alpha,m1: ${long}；beta,m2: ${long}；gamma,m3: ${long})`,
+      type: 'api_error',
+      code: 'no_healthy_supplier',
+    },
+  })
+  assert.ok(body.indexOf('"code"') > 200, '这条判据的前提：code 排在 200 字符之后')
+  globalThis.fetch = (async () => new Response(body, { status: 503 })) as typeof fetch
+  const adapter = new RA('http://x', { comboModels: async () => [] })
+  let code = ''
+  try {
+    for await (const _c of adapter.stream({ model: 'm', messages: [], signal: AbortSignal.timeout(3000) } as never)) void _c
+  } catch (e) { code = (e as { code?: string }).code ?? '' }
+  assert.equal(code, 'CLIENT')
+})
+
 test('流式：上游不发空行分隔时也要能分帧（前瞻完整 JSON）', async () => {
   // 部分上游/中间件只发 \n 不发 \n\n。两帧会被拼成 `{...}\n{...}` 而 parse
   // 失败。9router 逐行取天然没这问题，我们按空行分帧，就得补前瞻回退。

@@ -3450,3 +3450,111 @@ html[data-dsh-router-active]:not([data-dsh-taskboard-active]):not(
        缩进那种「引用块」的额外装饰（用户要求），层级只靠颜色就够。 */
     white-space: pre-wrap;
 }
+
+/* ============================================================
+   Pele 渲染 —— mermaid 代码块上的「渲染」按钮
+   （挂载点：conversation.chat.markdown.fence，key: 'mermaid'）
+
+   位置：宿主把 fence 层嵌在 `.md-code-block` 里，所以这里**不动代码块本身**，
+   只在它上方插一行工具条。宽度用 `100%` 跟着代码块走，不自带背景 ——
+   宿主的代码块已经有底色，再套一层就是两个盒子。
+   ============================================================ */
+
+.dshr-peleBlock {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    /* 代码块自己的外边距由宿主管（`.md-code-block` / `._fenceSeat_*`），
+       这里不叠加，否则一屏十几个围栏会越排越松。 */
+    margin: 0;
+}
+
+.dshr-peleBar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 20px;
+}
+
+.dshr-peleBtn {
+    border: 1px solid var(--dsw-alias-border-l2);
+    border-radius: 6px;
+    padding: 1px 8px;
+    color: var(--dsw-alias-label-secondary);
+    background: var(--dsw-alias-bg-layer-2);
+    font-size: 11.5px;
+    line-height: 18px;
+    cursor: pointer;
+}
+
+.dshr-peleBtn:hover:not(:disabled) {
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.dshr-peleBtn:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.dshr-peleHint {
+    color: var(--dsw-alias-label-tertiary);
+    font-size: 11.5px;
+    line-height: 16px;
+}
+
+.dshr-peleFail {
+    color: var(--dsw-alias-label-error);
+}
+
+/* 图的承载面：与代码块同款底色/圆角，看起来是"同一个块换了内容"。
+ *
+ * ⚠️ **`position: relative` 由我们给**：Pele 的缩放控件是 `position:absolute`
+ *    挂在右上角，它自己会在容器 `position === 'static'` 时才补上 relative（见
+ *    pele 的 `getComputedStyle(e).position === "static"` 分支）—— 但那是在挂载
+ *    之后才加的，首帧会闪一下。这里先给好，且与它要的值一致，不冲突。
+ *
+ * ⚠️ **没有 `overflow`**：Pele 缩放时改的是 SVG 的 `viewBox`（平移也是改
+ *    viewBox），不是靠滚动条。给它 `overflow:auto` 会出现一条永远滚不动的空
+ *    滚动条。 */
+.dshr-peleSurface {
+    box-sizing: border-box;
+    position: relative;
+    width: 100%;
+    border-radius: 8px;
+    padding: 12px;
+    background: var(--dsw-alias-markdown-code-block, var(--dsw-alias-bg-layer-2));
+}
+
+/* Pele 的配色走 CSS 变量。把宿主主题的色值喂进去 ⇒ 图跟着深浅色一起变，
+ * 不用为两套主题各渲染一遍。缺 token 时 Pele 自己的默认值兜底。
+ *
+ * ⚠️ 选择器挂 `.dshr-peleViewport` 而不是 `.dshr-peleSvg`：图与错误都由 Pele
+ *   **写进这个 div 里**，我们没有自己包一层（见 pele-fence.tsx 的说明）。 */
+.dshr-peleViewport .pele {
+    --pele-bg: transparent;
+    --pele-fg: var(--dsw-alias-label-primary);
+    --pele-muted: var(--dsw-alias-label-secondary);
+    --pele-line: var(--dsw-alias-label-secondary);
+    --pele-surface: var(--dsw-alias-bg-layer-1);
+    --pele-surface-alt: var(--dsw-alias-bg-layer-3);
+    --pele-border: var(--dsw-alias-border-l2);
+    --pele-accent: var(--dsw-alias-state-business-primary);
+    --pele-critical: var(--dsw-alias-state-error-primary);
+    --pele-error: var(--dsw-alias-state-error-primary);
+    --pele-font: var(--dsw-font-family, sans-serif);
+}
+
+/* ⚠️ 这里**刻意不给** `.dshr-peleViewport` 加焦点环。Pele 只要启用缩放就会给
+ *    SVG 加 `tabindex`（Enter/方向键要能用），`:has(svg[tabindex])` 于是**恒真**
+ *    —— 图会一直挂着一圈边框，像被选中了。键盘可达性由 Pele 自己管：它给 SVG
+ *    设 `tabindex`、在 `:focus-visible` 时留 outline，我们不要跟它抢。 */
+
+/* 渲染失败：Pele 用 `textContent` 把错误写进容器（`.pele-error`），
+ * 这层只负责字号与换行 —— 颜色它自己带（`--pele-error`）。 */
+.dshr-peleViewport .pele-error {
+    font-family: var(--dsw-font-markdown-code-font-family, monospace);
+    font-size: 12px;
+    line-height: 18px;
+    overflow-wrap: anywhere;
+}

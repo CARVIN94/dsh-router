@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pele rendering",
+    "description": "Adds a Render button to Mermaid code blocks in the conversation and draws them as SVG with Pele (off by default)"
+  }
+}

@@ -40,3 +40,15 @@
     - id: dsh-router-ext-prompt
       name: 'dsh-router-core/ext-prompt'
       disabled: true
+    # Pele 渲染扩展。**默认开启** —— 用户点名要的就是「对话里的 mermaid 多一个
+    # 渲染按钮」，默认关 = 装了看不见，等于没做（与 ext-prompt 那种「装上就改
+    # system prompt」的性质不同：那个是行为准则，这个是可见的 UI 增强）。
+    #
+    # 关掉的手段是这一行本身（设置 → 插件 → dsh-router-core → 包含的组件）：
+    # 关行 ⇒ loader 不 import ⇒ 扩展不进 `router.ext` 表 ⇒ 客户端读到的读数是
+    # off ⇒ mermaid 代码块上不长按钮，原样显示代码。
+    #
+    # 代价说清：装上后每个 mermaid 代码块上方多一行「渲染」按钮；**不会自动渲染**
+    # （点了才画），700 KB 的渲染器脚本也是点了才拉。
+    - id: dsh-router-ext-pele
+      name: 'dsh-router-core/ext-pele'

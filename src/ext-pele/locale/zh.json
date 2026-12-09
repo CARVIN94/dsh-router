@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pele 渲染",
+    "description": "给对话里的 Mermaid 代码块加一个「渲染」按钮，一键用 Pele 画成 SVG（默认关闭）"
+  }
+}

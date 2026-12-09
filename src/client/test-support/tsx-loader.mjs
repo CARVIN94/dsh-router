@@ -49,10 +49,21 @@ const ANY_PROXY = [
   '})',
 ].join('\n')
 
+/**
+ * 必须**用真包**的裸模块名（其余一律走万能桩）。
+ *
+ * - `react` / `react/*`：图标组件会走 `react/jsx-runtime` 产出真元素，桩掉就验不到形状；
+ * - `pele`：渲染判据要拿真库跑一段真 Mermaid（桩掉只能验到「调用发生」，
+ *   验不到「图对不对」）。它是纯 ESM、无 native 依赖，Node 直接能加载。
+ */
+const REAL_PACKAGES = new Set(['react', 'pele'])
+
 export async function resolve(spec, context, next) {
   if (spec.endsWith('.css')) return { url: CSS_STUB, shortCircuit: true }
-  // react 必须用真的：图标组件会走 react/jsx-runtime 产出真元素
-  if (spec === 'react' || spec.startsWith('react/')) return next(spec, context)
+  // react / pele 必须用真的（见 REAL_PACKAGES）
+  if (spec === 'react' || spec.startsWith('react/') || spec === 'pele' || spec.startsWith('pele/')) {
+    return next(spec, context)
+  }
   const bare = !spec.startsWith('.') && !spec.startsWith('node:') &&
     !spec.startsWith('/') && !spec.startsWith('file:') && !spec.startsWith('stub:')
   if (bare) {

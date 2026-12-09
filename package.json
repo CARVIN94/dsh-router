@@ -1,6 +1,6 @@
 {
   "name": "dsh-router-core",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "description": "DSH plugin: a simplified 9router (AI routing gateway). Adds a 路由系统 (Routing System) sidebar entry beside 记忆系统; the panel shows suppliers, account pool, combos, and endpoint/API keys.",
   "type": "module",
   "repository": {
@@ -42,6 +42,12 @@
     },
     "./ext-prompt/package.json": "./lib/ext-prompt/package.json",
     "./ext-prompt/locale/*.json": "./lib/ext-prompt/locale/*.json",
+    "./ext-pele": {
+      "types": "./lib/types/ext-pele/index.d.ts",
+      "default": "./lib/ext-pele/index.js"
+    },
+    "./ext-pele/package.json": "./lib/ext-pele/package.json",
+    "./ext-pele/locale/*.json": "./lib/ext-pele/locale/*.json",
     "./client": "./lib/client.js",
     "./src/*": "./src/*",
     "./package.json": "./package.json"
@@ -76,6 +82,9 @@
     "lib/ext-prompt/index.js",
     "lib/ext-prompt/package.json",
     "lib/ext-prompt/locale/*.json",
+    "lib/ext-pele/index.js",
+    "lib/ext-pele/package.json",
+    "lib/ext-pele/locale/*.json",
     "lib/types/**/*.d.ts",
     "src",
     "cordis.patch.yml",
@@ -96,7 +105,8 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5"
+    "@deepseek-ai/schemastery": "^3.18.5",
+    "pele": "^1.13.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.4",

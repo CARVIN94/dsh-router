@@ -1,0 +1,5 @@
+{
+  "name": "dsh-router-core-ext-pele",
+  "type": "module",
+  "description": "Pele 渲染扩展（随 dsh-router 核心分发）"
+}

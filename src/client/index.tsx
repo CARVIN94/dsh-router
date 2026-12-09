@@ -16,6 +16,7 @@ import { RouterComponentsSection } from './RouterComponentsSection.tsx'
 import { SettingsNavIcon } from './SettingsNavIcon.tsx'
 import { rewriteRouterModelHint } from './model-hint-copy.ts'
 import { LastHitDock } from './LastHitDock.tsx'
+import { PeleFence } from './pele-fence.tsx'
 import './router.css'
 
 /** 设置导航里这一页的显示名（`settings.section` 的 label）。 */
@@ -118,6 +119,28 @@ function mountComponentsSection(ctx: Ctx): (() => void) | undefined {
   }, RouterComponentsSection))
 }
 
+/**
+ * 对话里 mermaid 代码块的「渲染」按钮（官方 `conversation.chat.markdown.fence`
+ * 槽位，`key: 'mermaid'` 只拦 mermaid 围栏）。
+ *
+ * 为什么 `order: 100`：这个槽位是 **hoc**（层层包裹，`order` 小的在外层）。
+ * 宿主自带的 `diff` / `math` 两层用的是默认 0，跟它们抢同一层没有意义 ——
+ * 我们是**最内层**（最贴近代码块），于是 `children` 就是宿主画好的完整代码块，
+ * 拿到的是最终产物而不是半成品。
+ *
+ * 槽位不存在时（老宿主）`inject` 不触发 ⇒ 自动不挂，不引入硬 client inject。
+ */
+function mountPeleFence(ctx: Ctx): (() => void) | undefined {
+  const slots = ctx.slots
+  if (slots === undefined) return undefined
+  return slots.inject('conversation.chat.markdown.fence', () => slots.register({
+    name: 'conversation.chat.markdown.fence',
+    key: 'mermaid',
+    id: 'dsh-router-pele',
+    order: 100,
+  }, PeleFence))
+}
+
 export function apply(ctx: Ctx): void {
   // 「最近命中」徽章：走官方 conversation.composer.dock（scope: session → 组件
   // props 注入 sessionId，按当前会话取命中）。0.2.0 起这个座位无条件可用 ——
@@ -139,6 +162,12 @@ export function apply(ctx: Ctx): void {
   const disposeComponents = mountComponentsSection(ctx)
   if (disposeComponents !== undefined) {
     ctx.effect(() => disposeComponents, 'dsh-router: plugin page components')
+  }
+  // mermaid 代码块的「渲染」按钮。扩展行关掉时组件自己会退回原代码块
+  // （读数来自核心 `/ext`，见 pele-status.ts）—— 所以这里无条件挂。
+  const disposePele = mountPeleFence(ctx)
+  if (disposePele !== undefined) {
+    ctx.effect(() => disposePele, 'dsh-router: pele fence')
   }
   // 设置-模型 里 Router 卡片的那句死路提示 → 正确说法（只能认领后就地改写）
   ctx.effect(() => rewriteRouterModelHint(), 'dsh-router: models provider hint copy')

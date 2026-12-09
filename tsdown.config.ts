@@ -36,6 +36,10 @@ export default [
       // 分层提示词扩展的行：同一套管道（子路径模块 + 自己的 row.json/locale）。
       // 实现（content/render/mount）被 index.ts 内联进来，故这个子路径只有一个 js。
       'ext-prompt/index': 'src/ext-prompt/index.ts',
+      // Pele 渲染扩展的行。注意它**不内联 pele 本身**（712 KB）：脚本从磁盘按需
+      // 递出去，见 src/ext-pele/index.ts 的说明。pele 因此必须列在
+      // `deps.neverBundle` 之外 —— 它不是被 import 的，是 createRequire 解析的。
+      'ext-pele/index': 'src/ext-pele/index.ts',
     },
     outDir: 'lib',
     format: ['esm'],

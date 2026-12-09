@@ -20,6 +20,19 @@ export const ROUTER_TITLE = '路由'
 /** Same-origin API base the client panel fetches (host half serves it). */
 export const ROUTER_API_BASE = '/router/api'
 
+/**
+ * Pele 渲染器脚本的 same-origin 路径（`pele/global` 的原样字节）。
+ *
+ * 为什么由 host 递而不是打进 client bundle：pele 是 712 KB / gzip ~230 KB 的
+ * 浏览器库，而这条扩展**默认关闭** —— 打进主 bundle 就是让每个用户为一个关着的
+ * 功能付首屏代价。客户端只在第一次点「渲染」时 `<script src>` 拉一次。
+ *
+ * ⚠️ 它挂在 `/router/api/` 下面：那一段是**同一个 webServer 上的路由命名空间**
+ * （面板 API 也在这里），路径只是名字，形状由 handler 决定 —— 这一条回的是
+ * `text/javascript` 而不是 JSON。
+ */
+export const PELE_SCRIPT_PATH = '/router/api/pele.js'
+
 /** One account row from `/router/api/status`. */
 export interface RouterAccount {
   uid: string

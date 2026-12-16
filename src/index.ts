@@ -28,7 +28,11 @@
  *   PATCH /router/api/suppliers/:id/models/:mid           {enabled}
  *
  * `/v1/*` auth: gated by KeysStore.requireApiKey — when on, Bearer must be an
- * active library key. `/router/api/*` is same-origin, no auth.
+ * active library key. `/router/api/*` is same-origin, no auth. All routes are
+ * registered with `auth: 'anonymous'` because DSH 0.3 defaults WebRoute to
+ * `required` and would otherwise 401 before our handler runs (issue #16);
+ * `/v1/*` keeps its own KeysStore gate and `/router/api/*` stays login-free
+ * but still subject to the host Connection's same-origin/loopback policy.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
@@ -89,6 +93,19 @@ interface WebServerRoute {
   kind: 'prefix' | 'exact'
   path: string
   handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+  /**
+   * 路由准入策略（DSH 0.3 起 `/v1` 单面实现也在用，但字段来自 0.3 的
+   * `WebRoute.auth`）。**不写 = `required`**：0.3 的 `WebServer.authorize` 会先走
+   * `webserver/authorize`（Connection 校验登录态），不通过直接回 401/503，**handler
+   * 根本不会执行**（issue #16）。dsh-router 自己就是门禁：
+   *   - `/v1/*`、`/v1beta/models`：由 `withV1Auth` 的 `KeysStore` Bearer 校验守门；
+   *   - `/router/api/*`：same-origin 面板 API，原本就设计为无宿主登录鉴权；
+   *   - Pele 脚本：纯静态资源，客户端按需 `<script src>`。
+   * 所以所有路由都必须显式声明 `anonymous`。注意 0.3 的 Connection 对
+   * `anonymous` 仍做来源检查（loopback/trustedHosts + 同源），不是裸奔。
+   * 0.2 的 `WebRoute` 没有这个字段，host 注册时忽略它，行为不变。
+   */
+  auth?: 'anonymous' | 'required' | 'deny'
 }
 interface WebServer {
   register: (route: WebServerRoute) => () => void
@@ -240,7 +257,7 @@ export function apply(rawContext: unknown): void {
     path: string,
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
   ): void => {
-    disposers.push(ctx.webServer.register({ kind: 'exact', path, handler }))
+    disposers.push(ctx.webServer.register({ kind: 'exact', path, handler, auth: 'anonymous' }))
   }
 
   // ---- 供应商注册表：行（内置）+ 用户目录 js + 外部插件供应商 ----
@@ -250,7 +267,7 @@ export function apply(rawContext: unknown): void {
   const registerSupplierRoutes = (loaded: LoadedSupplier): void => {
     const dis: Array<() => void> = []
     for (const r of supplierRoutes(ROUTER_API_BASE, loaded, store, router)) {
-      dis.push(ctx.webServer.register(r))
+      dis.push(ctx.webServer.register({ ...r, auth: 'anonymous' }))
     }
     supplierDisposers.set(loaded.supplier.id, dis)
     log(`supplier routes registered: ${loaded.supplier.id}`)
@@ -505,6 +522,7 @@ export function apply(rawContext: unknown): void {
     kind: 'prefix',
     path: '/v1beta/models',
     handler: enterProtocol('gemini'),
+    auth: 'anonymous',
   }))
 
   // ---- /router/api/* (panel, same-origin) ----

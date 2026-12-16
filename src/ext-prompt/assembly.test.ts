@@ -25,7 +25,10 @@ async function assemble(
   opts: { masterOn?: boolean; data?: unknown } = {},
 ): Promise<PromptAssembly> {
   const ctx = new Context()
-  new SystemPrompt(ctx, {})
+  // 走静态 Config 归一化：0.3 起 `personaPrefix/personaSuffix` 是 `Volatile<string>`
+  // （必须由 schema 解析生成），直接传 `{}` 或普通字符串在 0.3 类型/运行期都不成立；
+  // `SystemPrompt.Config(...)` 在 0.2 与 0.3 都返回该版本的可直接构造配置。
+  new SystemPrompt(ctx, SystemPrompt.Config({}))
   let enabled = true
   const data = opts.data
   const dispose = mountPromptSection({
@@ -91,7 +94,7 @@ async function assembleWithSections(
   opts: { masterOn?: boolean; data?: unknown },
 ): Promise<{ names: string[]; text: string; dispose: () => void }> {
   const ctx = new Context()
-  new SystemPrompt(ctx, { includeHarnessIdentity: true, personaPrefix: 'PERSONA-PREFIX-SENTINEL' })
+  new SystemPrompt(ctx, SystemPrompt.Config({ includeHarnessIdentity: true, personaPrefix: 'PERSONA-PREFIX-SENTINEL' }))
   let enabled = true
   const cache = createSectionCache()
   // 与 index.ts 的监听器**同一形状**：先 next()、喂清单、再按落盘过滤

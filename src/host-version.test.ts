@@ -10,6 +10,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -45,10 +46,33 @@ test('地板之下（0.1.5/0.1.6/0.1.7）判为不支持 —— 会打警告而�
 })
 
 test('读不到版本 → 判为不支持（无法确认也值得说一声），且不抛', () => {
-  assert.equal(detectHostVersion(profileWithDsh(null)), undefined)
-  assert.equal(isHostSupported(profileWithDsh(null)), false)
-  // 垃圾版本号
-  assert.equal(isHostSupported(profileWithDsh('not-a-version')), false)
+  // `createRequire(...).resolve` 除了从 profile 向上找，还会走 NODE_PATH 等全局路径
+  // （本机启动环境把 NODE_PATH 指到了 DSH store，空 profile 会解析到真实宿主版本）。
+  // 「确实读不到」只能在**没有 NODE_PATH 的子进程**里验：Module 的全局搜索路径在进程
+  // 启动时就定了，测试进程里临时删 env 不生效。
+  const empty = profileWithDsh(null)
+  const bad = profileWithDsh('not-a-version')
+  const moduleUrl = new URL('./host-version.ts', import.meta.url).href
+  const script = `const m = await import(${JSON.stringify(moduleUrl)});` +
+    `console.log(JSON.stringify({` +
+    `emptyVersion: m.detectHostVersion(${JSON.stringify(empty)}),` +
+    `emptySupported: m.isHostSupported(${JSON.stringify(empty)}),` +
+    `badSupported: m.isHostSupported(${JSON.stringify(bad)}),` +
+    `missingBaseUrlThrew: (() => { try { m.isHostSupported(undefined); return false } catch { return true } })(),` +
+    `}))`
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.NODE_PATH
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { env, encoding: 'utf8' })
+  const result = JSON.parse(out) as {
+    emptyVersion: string | undefined
+    emptySupported: boolean
+    badSupported: boolean
+    missingBaseUrlThrew: boolean
+  }
+  assert.equal(result.emptyVersion, undefined)
+  assert.equal(result.emptySupported, false)
+  assert.equal(result.badSupported, false)
   // baseUrl 缺失（冷启动/单测）→ 回落 ~/.dsh/profiles/web，不抛
+  assert.equal(result.missingBaseUrlThrew, false)
   assert.doesNotThrow(() => isHostSupported(undefined))
 })

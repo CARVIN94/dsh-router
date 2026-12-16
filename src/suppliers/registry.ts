@@ -32,6 +32,8 @@ export interface WebServerRoute {
   kind: 'prefix' | 'exact'
   path: string
   handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+  /** 见核心 `WebServerRoute.auth`：供应商路由全是 `/router/api/*` 面板 API。 */
+  auth?: 'anonymous' | 'required' | 'deny'
 }
 
 function writeJson(res: ServerResponse, status: number, body: unknown): void {
@@ -423,5 +425,8 @@ export function supplierRoutes(base: string, loaded: LoadedSupplier, store: Supp
     })
   }
 
-  return routes
+  // 全部供应商端点是 `/router/api/*` 面板 API（same-origin，本就无宿主登录鉴权）。
+  // DSH 0.3 起路由默认 `required`，不声明就在宿主准入层 401（issue #16）。
+  // 统一在这里补：以后新增的通用路由不用记得各自写 auth。
+  return routes.map((r) => ({ ...r, auth: 'anonymous' as const }))
 }

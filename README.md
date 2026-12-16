@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-router-core"><img src="https://img.shields.io/npm/v/dsh-router-core?style=flat-square&logo=npm&label=npm" alt="npm version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" alt="MIT license"></a>
-  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="DSH 0.2.0" src="https://img.shields.io/badge/DSH-0.2.0-4d6bfe?style=flat-square" /></a>
+  <a href="https://www.npmjs.com/package/@deepseek-ai/dsh?activeTab=versions"><img alt="DSH 0.2.0 / 0.3.0" src="https://img.shields.io/badge/DSH-0.2.0%20%7C%200.3.0-4d6bfe?style=flat-square" /></a>
   <a href="#agent-team-支持"><img alt="Agent Team" src="https://img.shields.io/badge/Agent%20Team-%E2%9C%93-10b981?style=flat-square" /></a>
 </p>
 
@@ -45,8 +45,10 @@ dsh-router 按**会话身份**亲和选号:同会话固定落同一个连接(前
 
 ## 快速安装
 
-需要 **DSH `0.2.0` 及以上**、Node.js `>= 20`,以及 `web` profile。0.1.x 宿主不再支持(设置注册、
-tool 消息形态都已按 0.2.0 单面实现)。
+需要 **DSH `0.2.0` 或 `0.3.0`（含 0.2 / 0.3 的预发布版）**、Node.js `>= 20`,以及 `web` profile。
+0.1.x 宿主不再支持;0.2 与 0.3 的差异(路由准入默认值、图片请求目标字段、内置 LLM 失败码)都已在
+插件内适配,同一份产物两边都能用。0.2 的客户端插件运行在 React 18、0.3 运行在 React 19,
+本插件客户端构建按 React 19 类型编译并声明兼容两者(运行期 React 由宿主模块表提供)。
 
 ```bash
 dsh plugin --profile web add dsh-router-core
@@ -108,8 +110,11 @@ team 测试就是多个会话交错发请求。dsh-router 原生适配这个场�
 > **加连接**或**限制 team 并发成员数 ≤ 连接数**。详见
 > [`docs/pool-sticky-block.md`](docs/pool-sticky-block.md) §11。
 >
-> 版本适配:插件按 **DSH 0.2.0 单面**实现(0.1.5/0.1.7 的兼容分叉已删除)。跑在
-> 低于 0.2.0 的宿主上仍会加载,但会在宿主日志里打一条警告 —— 那些症状与「插件坏了」
+> 版本适配:支持 **DSH 0.2.x 与 0.3.x**（预发布版也认）。0.1.5/0.1.7 的兼容分叉已删除;
+> 0.2 与 0.3 的差异在插件内适配:路由注册带 `auth: 'anonymous'`（0.3 默认 `required`
+> 会 401,0.2 忽略该字段),图片请求目标同时带 0.2 的 `maxBytes` 与 0.3 的
+> `maxImageBytes`/`imageTargetBytes`,确定性失败使用两版都认的 `INVALID_REQUEST`/`HTTP_503`。
+> 跑在低于 0.2.0 的宿主上仍会加载,但会在宿主日志里打一条警告 —— 那些症状与「插件坏了」
 > 无法区分,所以宁可出声。
 
 ## 面板(设置 → 路由)
@@ -609,7 +614,7 @@ pele 只需改 `package.json` 的一行版本号,不用碰代码。
 
 ## 前提
 
-- **DSH 版本**:`0.2.0` 及以上(单面支持;低于此版本会在宿主日志里告警);
+- **DSH 版本**:`0.2.0` 或 `0.3.0`（含预发布版）;低于 0.2.0 会在宿主日志里告警;
 - 凭证由 dsh-router 核心统一管(SQLite 库 `<dataDir>/auths/credentials.sqlite`);
 - 供应商接入与开发见 [`docs/suppliers.md`](docs/suppliers.md);
 - 重启 DSH 后 `/v1/*` 即生效;面板管理账号、模型与密钥。

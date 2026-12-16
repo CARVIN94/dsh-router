@@ -139,6 +139,8 @@ test('★ 路由递出的是 pele 真字节，且 content-type 是脚本', async
   const route = registered.find((r) => r.path === PELE_SCRIPT_PATH)
   assert.ok(route !== undefined, `没注册 ${PELE_SCRIPT_PATH} 路由`)
   assert.equal(route!.kind, 'exact', '精确路径就够（不需要 prefix）')
+  assert.equal((route as { auth?: string }).auth, 'anonymous',
+    'DSH 0.3 路由默认 required，Pele 脚本必须显式匿名（issue #16）')
 
   const res = callRoute(route!.handler)
   assert.equal(res.status, 200)

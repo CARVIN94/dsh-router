@@ -267,3 +267,13 @@ test('models 路由：body 不是合法 JSON → 400（不是 500，也不是空
   assert.equal(body.ok, false)
   assert.ok(String(body.error).length > 0, '400 也要带原因，不能是空 body')
 })
+
+test('★ 供应商路由全部声明 auth: anonymous（0.3 默认 required 会 401）', () => {
+  // 供应商端点全是 `/router/api/*` 面板 API（same-origin，无宿主登录鉴权）。
+  // DSH 0.3 的 WebRoute 默认 required：漏一个就 401（issue #16）。
+  const loaded = fixture([{ uid: 'a' }], async () => ({ ok: true, status: 'ok' }))
+  const routes = supplierRoutes('/router/api', loaded, {} as SupplierConfigStore, {} as never)
+  assert.ok(routes.length > 0)
+  const missing = routes.filter((r) => r.auth !== 'anonymous').map((r) => r.path)
+  assert.deepEqual(missing, [], `没有声明 anonymous 的路由：${missing.join(', ')}`)
+})

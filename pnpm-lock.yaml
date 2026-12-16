@@ -12,22 +12,22 @@ importers:
         specifier: ^4.0.4
         version: 4.0.5(@deepseek-ai/cordis-plugin-include@1.0.10)(@deepseek-ai/cordis-plugin-loader@1.0.6)
       '@deepseek-ai/dsh-client-locale':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || ^0.3.0-rc.2
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-primitives':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || ^0.3.0-rc.2
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-client-ui-slots':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || ^0.3.0-rc.2
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-llm':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || ^0.3.0-rc.2
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)
       '@deepseek-ai/dsh-settings':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || ^0.3.0-rc.2
         version: 0.2.0-rc.2(e51dafe43a5a27f47f4db7be152e3f85)
       '@deepseek-ai/dsh-system-prompt':
-        specifier: ^0.2.0-rc.2
+        specifier: ^0.2.0-rc.2 || ^0.3.0-rc.2
         version: 0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.5))(@deepseek-ai/dsh-llm@0.2.0-rc.2(@deepseek-ai/cordis@4.0.5))(@deepseek-ai/dsh-scope@0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)(@deepseek-ai/dsh-invariants@0.2.0-rc.2(@deepseek-ai/cordis@4.0.5)))
       '@deepseek-ai/schemastery':
         specifier: ^3.18.5

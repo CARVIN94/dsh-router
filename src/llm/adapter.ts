@@ -34,33 +34,47 @@ import { mergeUsage, normalizeUsage, toTokenUsage, type UsageTokens } from '../r
  * devDependency）。本地声明与原包 `AttachmentStore.readImageRequest` 形状一致，
  * 宿主注入真实 store 时天然满足。
  *
- * ⚠️ **第二个参数是 `ImageRequestTarget`（`width` + `height` + `maxBytes`），
- * 不是 0.1.5 时代的 `ImageRequestPolicy`（`maxPixels` + `maxBytes`）**。宿主从
- * 0.1.6 起在 `validateTarget()` 里校验这三个字段，缺一个就抛
- * `Image request width must be a positive integer`，读图整体失败（issue #8）。
- * 这两个字段不是摆设：宿主的 `pipeline()` 按 **target 的长边**把图缩到该尺寸，
- * 短边由它自己推 —— 所以这里传投影后的尺寸，就是「按预算给我这张图」。
+ * ⚠️ **第二个参数要同时带 0.2 与 0.3 的 `ImageRequestTarget` 字段**：
+ *   - 0.2 的 `validateTarget()` 查 `width` + `height` + `maxBytes`；
+ *   - 0.3 的 `validateTarget()` 查 `width` + `height` + `maxImageBytes` +
+ *     `imageTargetBytes`，并要求 `imageTargetBytes <= maxImageBytes`。
+ * 两版都只读自己那组字段、忽略多余的键，所以同时带上五字段两边都能过；只带
+ * 一边的字段会让另一边抛 `Image request <field> must be a positive integer.`，
+ * 读图整体失败（0.1.6 那次是 issue #8，0.3 是 issue #16，同一个函数换字段名）。
+ *
+ * 字段语义：
+ *   - `width`/`height`：最大请求尺寸。宿主的 `pipeline()` 按 **target 的长边**
+ *     缩放，短边自己推；尺寸达标后实际输出可能因字节上限更小。
+ *   - `maxBytes`（0.2）/ `maxImageBytes`（0.3）：编码后字节硬上限，结果永不超过。
+ *   - `imageTargetBytes`（0.3）：编码后的首选软目标（必须 `<= maxImageBytes`），
+ *     只超它不会继续缩尺寸，只降编码质量。
  */
 export interface RouterAttachmentStore {
   readImageRequest(
     ref: { attachmentId: string; mediaType: string; bytes: number; width: number; height: number },
-    target: { width: number; height: number; maxBytes: number },
+    target: {
+      width: number
+      height: number
+      maxBytes: number
+      maxImageBytes: number
+      imageTargetBytes: number
+    },
     signal?: AbortSignal,
   ): Promise<{ mediaType: string; data: Uint8Array }>
 }
 
 /** 送上游的请求图的像素预算（宽 × 高），沿用 0.1.5 时代 `maxPixels` 的意图。 */
 const MAX_REQUEST_PIXELS = 64e4
-/** 送上游的请求图的字节上限。 */
+/** 送上游的请求图的字节硬上限（编码后、base64 之前）。 */
 const MAX_REQUEST_BYTES = 1024 * 1024
 
 /**
  * 把源图尺寸投影到「总像素 ≤ maxPixels」的请求目标（等比、只缩不放）。
  *
- * 为什么需要它：宿主 0.1.6 起要的是 `ImageRequestTarget`（width/height/maxBytes），
- * 而「别把一张 12MP 手机照原样塞进对话」这个意图原本靠 `maxPixels` 表达。
- * 宿主自己**只按 target 的长边**缩放、短边由它推，所以我们要做的只是给出一组
- * 落在预算内的正整数；短边取 floor 即可（它只参与校验与缓存键，不决定出图尺寸）。
+ * 为什么需要它：宿主 0.2/0.3 要的是 `ImageRequestTarget`（见上），而「别把一张
+ * 12MP 手机照原样塞进对话」这个意图原本靠 `maxPixels` 表达。宿主自己**只按
+ * target 的长边**缩放、短边由它推，所以我们要做的只是给出一组落在预算内的正
+ * 整数；短边取 floor 即可（它只参与校验与缓存键，不决定出图尺寸）。
  *
  * 没有直接复用官方的 `requestImageDimensions`（`@deepseek-ai/dsh-attachment` 有导出）：
  * 本文件刻意不依赖那个包（见 `RouterAttachmentStore` 的说明 —— 它是宿主注入的
@@ -277,15 +291,23 @@ async function imageParts(
     return [{ type: 'text', text: imagePlaceholder(ref.attachmentId) }]
   }
   const ref0 = { attachmentId: ref.attachmentId, mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height }
-  // 目标 = 源尺寸按 64e4 像素预算等比投影后的宽高 + 字节上限（0.1.6+ 的 target 形状）
-  const target = { ...projectImageDimensions(ref.width, ref.height, MAX_REQUEST_PIXELS), maxBytes: MAX_REQUEST_BYTES }
+  // 目标 = 源尺寸按 64e4 像素预算等比投影后的宽高 + 0.2/0.3 两版
+  // ImageRequestTarget 字段（两边各取各的，多余的键被忽略）。软目标取与硬上限
+  // 同值：等价于旧 maxBytes 的「先按质量阶梯压到 1 MiB，压不进去再缩尺寸」。
+  const target = {
+    ...projectImageDimensions(ref.width, ref.height, MAX_REQUEST_PIXELS),
+    maxBytes: MAX_REQUEST_BYTES,
+    maxImageBytes: MAX_REQUEST_BYTES,
+    imageTargetBytes: MAX_REQUEST_BYTES,
+  }
   try {
     const img = await attachments.readImageRequest(ref0, target, signal)
     return [{ type: 'image_url', image_url: { url: `data:${img.mediaType};base64,${bytesToBase64(img.data)}` } }]
   } catch (err) {
     // 曾经这里是空 catch：宿主把请求目标从 maxPixels 换成 width/height 之后读图
-    // 全失败，图被静默换成占位文本，跨两个内测版本没被发现（issue #8）。降级仍然
-    // 保留（不能让整条消息失败），但原因必须出口。
+    // 全失败，图被静默换成占位文本，跨两个内测版本没被发现（issue #8）；0.3 把
+    // target 改成 maxImageBytes/imageTargetBytes 时同一处又以同样方式静默失效
+    // （issue #16）。降级仍然保留（不能让整条消息失败），但原因必须出口。
     log?.(`读取图片 ${ref.attachmentId} 失败，已降级为占位文本：${(err as Error).message}`)
     return [{ type: 'text', text: imagePlaceholder(ref.attachmentId) }]
   }
@@ -821,9 +843,16 @@ export class RouterAdapter extends LlmAdapter {
     try {
       if (!resp.ok) {
         const detail = await resp.text().catch(() => '')
+        // 确定性失败用内置「不可重试」码而不是自造码：0.3 起 `new LlmError` 只接受
+        // `BuiltinLlmFailureCode`（内置码或 `HTTP_<status>`），自造的 `CLIENT` 类型上
+        // 已被拒。`INVALID_REQUEST` 与 `HTTP_503` 都不在 dsh-llm 默认可重试白名单里，
+        // 「一次都不重试」的语义不变（0.2 的 code 是 string，同样接受这两个码）。
+        const code = isDeterministicRouterError(resp.status, detail)
+          ? (resp.status === 503 ? 'HTTP_503' : 'INVALID_REQUEST')
+          : 'TRANSPORT'
         throw new LlmError(
           `dsh-router /v1 returned ${resp.status}: ${detail.slice(0, 200)}`,
-          isDeterministicRouterError(resp.status, detail) ? 'CLIENT' : 'TRANSPORT',
+          code,
         )
       }
       if (resp.body === null) return
@@ -837,10 +866,11 @@ export class RouterAdapter extends LlmAdapter {
 /**
  * 这条非 2xx 是否是**确定性失败**——同一请求重发也会得到同样答案。
  *
- * 只有 `CLIENT` 这种不在 dsh-llm 默认可重试白名单（EMPTY_RESPONSE/RATE_LIMIT/
- * SERVER/TIMEOUT/TRANSPORT，adapter.test.ts 锁了一份副本）里的自造码才能让
- * 重试一次都不发生（dsh-llm-retry 的判定：`!policy.retryableCodes.includes(
- * failure.code)` → 直接放行不重试）。
+ * 只有不在 dsh-llm 默认可重试白名单（EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/
+ * TRANSPORT，adapter.test.ts 锁了一份副本）里的码才能让重试一次都不发生
+ * （dsh-llm-retry 的判定：`!policy.retryableCodes.includes(failure.code)` → 直接
+ * 放行不重试）。确定性 503 用 `HTTP_503`、确定性 400 用 `INVALID_REQUEST`：
+ * 两者都是 0.3 的 `BuiltinLlmFailureCode`，且都不在白名单里。
  *
  * 两种确定性失败，出口都在本进程 `router/index.ts`：
  *

@@ -36,6 +36,8 @@ interface WebServerFace {
     kind: 'prefix' | 'exact'
     path: string
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+    /** 见核心 `WebServerRoute.auth`：DSH 0.3 起路由默认 `required`，不声明就 401。 */
+    auth?: 'anonymous' | 'required' | 'deny'
   }) => () => void
 }
 
@@ -144,6 +146,9 @@ export function apply(ctx: {
       kind: 'exact',
       path: PELE_SCRIPT_PATH,
       handler: servePeleScript(resolvePeleScript),
+      // 纯静态脚本资源：客户端点「渲染」时 `<script src>` 拉取，不带宿主登录态。
+      // DSH 0.3 默认 required 会让这里 401（issue #16）；anonymous 仍受 Connection 来源检查。
+      auth: 'anonymous',
     })
     return () => {
       disposeRoute()

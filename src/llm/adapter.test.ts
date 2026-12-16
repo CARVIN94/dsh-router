@@ -665,19 +665,19 @@ test('流式：只有坏帧时才按断流处理，且 code 可重试', async ()
  * 为什么要有这一组：全灭 503 的信封 `no_healthy_supplier` 是**确定性失败**
  * （腿冷却是时间函数，不是请求函数——重发只会把每条腿再全打一遍再吃同一个
  * 503），此前一律归 `TRANSPORT`（白名单内，dsh-llm-retry 重试 5 次），一次
- * 用户可见的 503 实际代价是 6× 上游请求 + ~12s backoff。现在归自造码
- * `CLIENT`（白名单外 → 一次都不重试）。
+ * 用户可见的 503 实际代价是 6× 上游请求 + ~12s backoff。现在归 `HTTP_503`
+ * （内置 `HTTP_<status>` 码，白名单外 → 一次都不重试）。
  *
  * 对照面：500 仍是 `TRANSPORT` 可重试——那才是值得再试一次的瞬时故障；
  * 503 但 body 不是本进程写死的 JSON 信封（截断/其他来源）也保守可重试，
  * 宁可多试也别错杀。
  */
-test('/v1 全灭 503 归 CLIENT 不可重试；500 与非信封 503 仍可重试', async () => {
+test('/v1 全灭 503 归 HTTP_503 不可重试；500 与非信封 503 仍可重试', async () => {
   const { RouterAdapter: RA } = await import('./adapter.ts')
   const cases = [
     // 本进程 router/index.ts 三处出口的真实形状
-    [503, JSON.stringify({ error: { message: 'combo ["money"]: all models unavailable', type: 'api_error', code: 'no_healthy_supplier' } }), 'CLIENT'] as const,
-    [503, JSON.stringify({ error: { message: 'all suppliers unavailable', type: 'api_error', code: 'no_healthy_supplier' } }), 'CLIENT'] as const,
+    [503, JSON.stringify({ error: { message: 'combo ["money"]: all models unavailable', type: 'api_error', code: 'no_healthy_supplier' } }), 'HTTP_503'] as const,
+    [503, JSON.stringify({ error: { message: 'all suppliers unavailable', type: 'api_error', code: 'no_healthy_supplier' } }), 'HTTP_503'] as const,
     // 确定性之外的：500（瞬时故障，值得再试）、503 但不是我们的信封
     //（截断 / 外部来源）、以及 detail 缺 code 字段
     [500, '{"error":{"code":"boom"}}', 'TRANSPORT'] as const,
@@ -693,8 +693,8 @@ test('/v1 全灭 503 归 CLIENT 不可重试；500 与非信封 503 仍可重试
       for await (const _c of adapter.stream({ model: 'm', messages: [], signal: AbortSignal.timeout(3000) } as never)) void _c
     } catch (e) { code = (e as { code?: string }).code ?? '' }
     assert.equal(code, want, `HTTP ${status} body=${body.slice(0, 40)}…`)
-    if (want === 'CLIENT') {
-      assert.ok(!RETRYABLE_CODES.includes(code), 'CLIENT 不在白名单里（一次都不重试才是本组的目的）')
+    if (want === 'HTTP_503') {
+      assert.ok(!RETRYABLE_CODES.includes(code), 'HTTP_503 不在白名单里（一次都不重试才是本组的目的）')
     }
   }
 })
@@ -702,18 +702,18 @@ test('/v1 全灭 503 归 CLIENT 不可重试；500 与非信封 503 仍可重试
 /**
  * 为什么要有这一组：`/v1` 在 2026-12 起对**确定性失败**回 400（`invalid_model`：
  * 模型名不可路由；`invalid_request`：请求体被上游拒）。这两类与全灭 503 是同一
- * 个性质——重发不会变——所以也必须归 `CLIENT`。漏掉它们的后果很具体：宿主把
+ * 个性质——重发不会变——所以也必须归 `INVALID_REQUEST`（不可重试）。漏掉它们的后果很具体：宿主把
  * 同一条坏请求再打 5 次（每次都是 400），用户多等十几秒才看到真正有用的那一句
  * 「你的请求体哪里不对」。
  *
  * 对照面：400 但不是这两个 code（如鉴权 401 之外宿主自己兜的 400、上游转发的
  * 400）仍归 `TRANSPORT`——我们只对本进程写死的信封下断言。
  */
-test('/v1 确定性 4xx（invalid_model / invalid_request）也归 CLIENT 不可重试', async () => {
+test('/v1 确定性 4xx（invalid_model / invalid_request）也归 INVALID_REQUEST 不可重试', async () => {
   const { RouterAdapter: RA } = await import('./adapter.ts')
   const cases = [
-    [400, JSON.stringify({ error: { message: 'model "x" 缺供应商前缀（应为 supplierId,modelId）', type: 'api_error', code: 'invalid_model' } }), 'CLIENT'] as const,
-    [400, JSON.stringify({ error: { message: 'combo "deepseek": all models unavailable (a,m1: bad_request: messages[2] is null)', type: 'api_error', code: 'invalid_request' } }), 'CLIENT'] as const,
+    [400, JSON.stringify({ error: { message: 'model "x" 缺供应商前缀（应为 supplierId,modelId）', type: 'api_error', code: 'invalid_model' } }), 'INVALID_REQUEST'] as const,
+    [400, JSON.stringify({ error: { message: 'combo "deepseek": all models unavailable (a,m1: bad_request: messages[2] is null)', type: 'api_error', code: 'invalid_request' } }), 'INVALID_REQUEST'] as const,
     // 非本进程信封的 400：保守可重试
     [400, '{"error":{"code":"invalid_request_error"}}', 'TRANSPORT'] as const,
     [400, 'upstream 400 without json', 'TRANSPORT'] as const,
@@ -749,7 +749,7 @@ test('全灭信封带出每条腿的原因后仍被判为确定性失败（code 
   try {
     for await (const _c of adapter.stream({ model: 'm', messages: [], signal: AbortSignal.timeout(3000) } as never)) void _c
   } catch (e) { code = (e as { code?: string }).code ?? '' }
-  assert.equal(code, 'CLIENT')
+  assert.equal(code, 'HTTP_503')
 })
 
 test('流式：上游不发空行分隔时也要能分帧（前瞻完整 JSON）', async () => {
@@ -810,39 +810,45 @@ test('resolveModel 透传组合的 contextWindow（自动压缩才能算阈值�
 /**
  * 假附件 store：**按宿主的方式校验请求目标**，返回指定 mediaType + bytes 的请求版本。
  *
- * 为什么必须校验：宿主 0.1.6 起把请求目标从 `ImageRequestPolicy`（maxPixels +
- * maxBytes）换成 `ImageRequestTarget`（width + height + maxBytes），字段不匹配就在
- * `validateTarget()` 抛错。之前这个假 store **两个参数都不看**（`async () => ({...})`），
- * 于是插件侧传错字段没有任何测试会发现 —— 生产里图片静默降级成占位文本，跨两个
- * 内测版本没人察觉（issue #8）。现在假 store 照宿主那样校验，字段写错会当场红。
+ * 为什么必须校验：0.2 的 `validateTarget()` 查 width/height/maxBytes，0.3 查
+ * width/height/maxImageBytes/imageTargetBytes（且后两者须 `imageTargetBytes <=
+ * maxImageBytes`）；字段不匹配就在 `validateTarget()` 抛错。之前这个假 store
+ * **两个参数都不看**（`async () => ({...})`），于是插件侧传错字段没有任何测试会
+ * 发现 —— 生产里图片静默降级成占位文本，跨两个内测版本没人察觉（issue #8）；
+ * 0.3 改字段名时同一处又静默失效（issue #16）。现在假 store 两版宿主规则都照
+ * 校验（目标同时带两版字段），字段写错会当场红。
  */
 function fakeAttachments(mediaType = 'image/png', data = new TextEncoder().encode('<png-bytes>')): {
   readImageRequest: (
     ref: { attachmentId: string; mediaType: string; bytes: number; width: number; height: number },
-    target: { width: number; height: number; maxBytes: number },
+    target: { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number },
   ) => Promise<{ mediaType: string; data: Uint8Array }>
   /** 最近一次收到的请求目标，供断言检查。 */
-  lastTarget?: { width: number; height: number; maxBytes: number }
+  lastTarget?: { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number }
 } {
   // 用闭包记录而不是 `this`：对象字面量里的箭头函数拿不到宿主对象。
   // 显式标注类型，否则 `store.lastTarget = …` 会被推断出的窄类型挡下。
   const store: {
     readImageRequest: (
       ref: { attachmentId: string; mediaType: string; bytes: number; width: number; height: number },
-      target: { width: number; height: number; maxBytes: number },
+      target: { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number },
     ) => Promise<{ mediaType: string; data: Uint8Array }>
-    lastTarget?: { width: number; height: number; maxBytes: number }
+    lastTarget?: { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number }
   } = {
-    readImageRequest: async (_ref: unknown, target: { width: number; height: number; maxBytes: number }) => {
-      // 与宿主 validateTarget **逐字同规则**：它查的是 width/height/maxBytes 这三个
-      // 键**存在且为正整数**。注意不能写成「遍历传进来的键校验」——那样漏掉整个
-      // 键（0.1.5 的 maxPixels）反而能过，闸门就成了摆设（实测：这么写时把实现改回
-      // maxPixels，45 条测试全绿）。
-      for (const key of ['width', 'height', 'maxBytes']) {
+    readImageRequest: async (_ref: unknown, target: { width: number; height: number; maxBytes: number; maxImageBytes: number; imageTargetBytes: number }) => {
+      // 与宿主 0.2/0.3 的 validateTarget **逐字同规则**：0.2 查 width/height/
+      // maxBytes，0.3 查 width/height/maxImageBytes/imageTargetBytes 并要求
+      // `imageTargetBytes <= maxImageBytes`；所有字段都必须是正整数。注意不能写成
+      // 「遍历传进来的键校验」——那样漏掉整个键（如只给 0.3 字段忘了 0.2 的
+      // maxBytes）反而能过，闸门就成了摆设。
+      for (const key of ['width', 'height', 'maxBytes', 'maxImageBytes', 'imageTargetBytes']) {
         const value = (target as unknown as Record<string, unknown>)[key]
-        if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
           throw new Error(`Image request ${key} must be a positive integer.`)
         }
+      }
+      if (target.imageTargetBytes > target.maxImageBytes) {
+        throw new Error('Image request imageTargetBytes must not exceed maxImageBytes.')
       }
       store.lastTarget = target
       return { mediaType, data }
@@ -869,9 +875,9 @@ async function captureBodyWith(options: Record<string, unknown>, attachments?: u
   return captured
 }
 
-/* ---------------- 请求目标：形状与像素预算（issue #8 的回归闸门） ---------------- */
+/* ---------------- 请求目标：形状与像素预算（issue #8 / #16 的回归闸门） ---------------- */
 
-test('目标：请求目标是 0.1.6+ 的 target 形状（width/height/maxBytes），没有 0.1.5 的 maxPixels', async () => {
+test('目标：请求目标同时满足 0.2（maxBytes）与 0.3（maxImageBytes/imageTargetBytes）的 ImageRequestTarget，没有 maxPixels', async () => {
   const attachments = fakeAttachments()
   await captureBodyWith({
     messages: [{ role: 'user', content: [
@@ -880,10 +886,12 @@ test('目标：请求目标是 0.1.6+ 的 target 形状（width/height/maxBytes�
   }, attachments)
   const target = attachments.lastTarget
   assert.ok(target !== undefined, '必须真的调过 readImageRequest')
-  assert.deepEqual(Object.keys(target).sort(), ['height', 'maxBytes', 'width'],
-    '键就是宿主 validateTarget 查的那三个；多一个少一个都会被宿主拒')
+  assert.deepEqual(Object.keys(target).sort(), ['height', 'imageTargetBytes', 'maxBytes', 'maxImageBytes', 'width'],
+    '键就是 0.2/0.3 validateTarget 查的并集；多一个少一个都会被宿主拒')
   assert.equal('maxPixels' in (target as unknown as Record<string, unknown>), false,
     '0.1.5 时代的 maxPixels 不再被宿主接受，带上它等于没传 width/height')
+  assert.ok(target.imageTargetBytes <= target.maxImageBytes,
+    '软目标必须不大于硬上限（宿主 validateTarget 的第二条校验）')
 })
 
 test('目标：大图按 64e4 像素预算等比投影（不放大；小图原样）', async () => {
@@ -904,7 +912,13 @@ test('目标：大图按 64e4 像素预算等比投影（不放大；小图原�
       { type: 'image', attachment: { attachmentId: 'sha256:cc', mediaType: 'image/png', bytes: 11, width: 4, height: 2 } },
     ] }],
   }, small)
-  assert.deepEqual(small.lastTarget, { width: 4, height: 2, maxBytes: 1024 * 1024 }, '预算内的小图不放大')
+  assert.deepEqual(small.lastTarget, {
+    width: 4,
+    height: 2,
+    maxBytes: 1024 * 1024,
+    maxImageBytes: 1024 * 1024,
+    imageTargetBytes: 1024 * 1024,
+  }, '预算内的小图不放大')
 })
 
 test('降级留痕：读图失败会写一条 log，不再静默（issue #8 为什么能静默两个版本）', async () => {

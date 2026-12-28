@@ -110,10 +110,14 @@ team 测试就是多个会话交错发请求。dsh-router 原生适配这个场�
 > **加连接**或**限制 team 并发成员数 ≤ 连接数**。详见
 > [`docs/pool-sticky-block.md`](docs/pool-sticky-block.md) §11。
 >
-> 版本适配:支持 **DSH 0.2.x 与 0.3.x**（预发布版也认）。0.1.5/0.1.7 的兼容分叉已删除;
+> 版本适配:支持 **DSH 0.2.x、0.3.x 与 0.4.x**（预发布版也认）。0.1.5/0.1.7 的兼容分叉已删除;
 > 0.2 与 0.3 的差异在插件内适配:路由注册带 `auth: 'anonymous'`（0.3 默认 `required`
 > 会 401,0.2 忽略该字段),图片请求目标同时带 0.2 的 `maxBytes` 与 0.3 的
 > `maxImageBytes`/`imageTargetBytes`,确定性失败使用两版都认的 `INVALID_REQUEST`/`HTTP_503`。
+> 0.4 沿用这些接口(`webServer.register` 的 `auth`、`llm.register*`、slots、
+> `systemPrompt.section`),代码无需分叉,但**宿主的兼容性预检**会在启动/安装时按
+> `peerDependencies` 里的 `@deepseek-ai/dsh-*` 范围禁用不匹配的插件,所以声明里必须
+> 含 `^0.4.0-rc.1`,否则 0.4 上整包被静默关掉。
 > 跑在低于 0.2.0 的宿主上仍会加载,但会在宿主日志里打一条警告 —— 那些症状与「插件坏了」
 > 无法区分,所以宁可出声。
 
